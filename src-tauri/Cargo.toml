@@ -3,6 +3,7 @@ name = "quotaradar"
 version = "0.1.0"
 description = "AI 额度管理与重置情报雷达"
 edition = "2021"
+license = "MIT"
 
 [lib]
 name = "quotaradar_lib"

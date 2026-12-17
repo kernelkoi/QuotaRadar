@@ -17,3 +17,4 @@
 - 系统托盘常驻后台调度；本地 SQLite 存储。
 - 保存设置立即生效（采集转后台执行），主题切换即时持久化。
 - 后端 40 项单元测试、GitHub Actions CI、Dependabot 与仓库规范文档。
+- MIT License。

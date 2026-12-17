@@ -140,4 +140,4 @@ QuotaRadar/
 
 ## 许可
 
-本项目目前未附带开源许可证，默认保留所有权利；如需开源许可请先补充 `LICENSE` 文件。
+本项目基于 [MIT License](LICENSE) 开源。
