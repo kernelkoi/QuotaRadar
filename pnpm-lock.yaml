@@ -22,8 +22,8 @@ importers:
         specifier: ^2
         version: 2.13.1
       '@vitejs/plugin-vue':
-        specifier: ^5
-        version: 5.2.4(vite@6.4.6)(vue@3.5.47(typescript@5.9.3))
+        specifier: ^6
+        version: 6.1.1(vite@6.4.6)(vue@3.5.47(typescript@5.9.3))
       typescript:
         specifier: ^5.6
         version: 5.9.3
@@ -211,6 +211,9 @@ packages:
 
   '@jridgewell/sourcemap-codec@1.6.0':
     resolution: {integrity: sha512-T7jf+5zgsZHwNJ4lvQ7/aezbyk0nNX+zJVWpmHA7VYsEx7a7qr5Rg5IbtJFqkgze5Y2sruq1RUY8Q837Od7iFw==}
+
+  '@rolldown/pluginutils@1.1.2':
+    resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
   '@rollup/rollup-android-arm-eabi@4.71.1':
     resolution: {integrity: sha512-fjrqCsxCK3mDnavo+hryrEbNpQFq2OzxPdYRPbJMnZ6462VKyv2Y+z8fWh/CZq+ET/vFmluDCRn8qkxt3ZpPUQ==}
@@ -440,12 +443,12 @@ packages:
   '@types/estree@1.0.11':
     resolution: {integrity: sha512-YBdNe5JcjYR0sPhJW1QIeRCmI11YhYvaRuGCs9+WCeTTb+Yhb2BE2XMe5/wAqF10FK5g3+q1PDhQABfT7aX0gg==}
 
-  '@vitejs/plugin-vue@5.2.4':
-    resolution: {integrity: sha512-7Yx/SXSOcQq5HiiV3orevHUFn+pmMB4cgbEkDYgnkUWb0WfeQ/wa2yFv6D5ICiCQOVpjA7vYDXrC7AGO8yjDHA==}
-    engines: {node: ^18.0.0 || >=20.0.0}
+  '@vitejs/plugin-vue@6.1.1':
+    resolution: {integrity: sha512-ESHe2nVa454xILK3YHLF0NCbtk6CMib3VdxAcGuyis1P6amD5WtTxkPXrQc6s6NtGzqz/Nf9aNA22wJJA8rK7g==}
+    engines: {node: ^20.19.0 || >=22.12.0}
     peerDependencies:
-      vite: ^5.0.0 || ^6.0.0
-      vue: ^3.2.25
+      vite: ^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0
+      vue: ^3.2.25 || ^3.6.0-rc.15
 
   '@volar/language-core@2.4.15':
     resolution: {integrity: sha512-3VHw+QZU0ZG9IuQmzT68IyN4hZNd9GchGPhbD9+pa8CVv7rnoOZwo7T8weIbrRmihqy3ATpdfXFnqRrfPVK6CA==}
@@ -743,6 +746,8 @@ snapshots:
 
   '@jridgewell/sourcemap-codec@1.6.0': {}
 
+  '@rolldown/pluginutils@1.1.2': {}
+
   '@rollup/rollup-android-arm-eabi@4.71.1':
     optional: true
 
@@ -876,8 +881,9 @@ snapshots:
 
   '@types/estree@1.0.11': {}
 
-  '@vitejs/plugin-vue@5.2.4(vite@6.4.6)(vue@3.5.47(typescript@5.9.3))':
+  '@vitejs/plugin-vue@6.1.1(vite@6.4.6)(vue@3.5.47(typescript@5.9.3))':
     dependencies:
+      '@rolldown/pluginutils': 1.1.2
       vite: 6.4.6
       vue: 3.5.47(typescript@5.9.3)
 
