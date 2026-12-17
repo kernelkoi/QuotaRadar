@@ -1,12 +1,31 @@
 # QuotaRadar
 
-AI 额度管理与重置情报雷达（Demo）。一个本地运行、默认只读的轻量 Windows 桌面工具（Tauri 2 + Rust + Vue 3 + TypeScript + SQLite），解决三个问题：
+**本地优先的 AI 额度监控与重置情报雷达** —— 一个轻量、只读、不消耗推理额度的 Windows 桌面工具（Tauri 2 + Rust + Vue 3 + TypeScript + SQLite）。
 
-1. **Quota Monitor**：我现在还有多少 AI 额度？
-2. **Quota Planner**：按照我的使用计划，现在应该消耗多少额度？
-3. **Quota Radar**：官方是否可能额外重置额度，我能否提前获知？
+它回答三个问题：
 
-独立项目，不共享 QuotaPilot 的业务代码。
+1. **额度监控**：我现在还有多少 AI 额度？什么时候重置？
+2. **额度规划**：按照我的消耗计划，现在应该剩多少？是偏快还是偏慢？
+3. **重置情报**：官方是否可能额外重置额度？能否提前获知？
+
+> 独立项目，不共享 QuotaPilot 的业务代码。
+
+## 界面预览
+
+| 总览（浅色） | 额度规划 | 设置（深色） |
+| --- | --- | --- |
+| ![总览](docs/screenshots/overview-light.png) | ![额度规划](docs/screenshots/planner-light.png) | ![设置](docs/screenshots/settings-dark.png) |
+
+## 特性
+
+- **真实额度采集**
+  - **Codex**：通过官方 `codex app-server` 的只读 JSON-RPC 接口 `account/rateLimits/read` 读取短周期 / 周额度 / 重置卡。
+  - **Antigravity**：调用官方文档化的 `agy usage --json`（需已登录的 agy ≥ 1.5.22），返回的 Gemini、Claude & GPT 模型组各自成为独立额度池；也支持手动输入、模拟数据或关闭，并在界面明确标记数据来源。
+- **个性化额度规划**：前置消耗（前期 45% / 中期 38% / 后期 17%）与均匀消耗两种模式，支持应急储备、偏差阈值、临时加速；按真实重置时间计算周期进度，非整数天分段线性插值。
+- **重置情报雷达**：聚合 tokenusage.dev 公开数据，标注可信度与原始帖子链接；去重、未读管理、Windows 系统通知（首次同步不刷屏）。
+- **情报 × 规划联动**：官方重置公告提醒；临时加速需用户手动确认且保留应急储备；只有本地采集确认真实恢复后才更新额度周期。
+- **异常检测**：识别正常重置、疑似提前重置、部分额度恢复、重置时间变化、规则变化与账户切换；恢复类异常需约 15 秒后的二次采样确认，避免接口抖动误报。
+- **安静克制的界面**：中文字体、暖色浅色 / 深色主题（右上角一键即时切换）、托盘常驻后台调度、自绘 SVG 图表、无 UI 框架与路由库。
 
 ## 快速开始
 
@@ -38,21 +57,24 @@ pnpm build          # vue-tsc 类型检查 + 前端构建
 | 功能 | 状态 | 数据来源 | UI 标记 |
 | --- | --- | --- | --- |
 | Codex 额度监控（短周期 + 周额度 + 重置卡） | **真实采集** | 官方 `codex app-server` 只读 JSON-RPC `account/rateLimits/read` | 绿色「真实采集」 |
-| Antigravity 额度监控 | **真实采集**（官方 CLI）/ 手动输入 / 模拟数据 | 官方 `agy usage --json`（只读，使用 agy 自身登录态，需 agy ≥ 1.5.22）；或用户在设置中手动填写 / 显式启用模拟生成 | 绿色「真实采集」/ 蓝色「手动输入」/ 黄色「模拟数据」 |
+| Antigravity 额度监控 | **真实采集**（官方 CLI）/ 手动输入 / 模拟数据 | 官方 `agy usage --json`（只读，使用 agy 自身登录态，需 agy ≥ 1.5.22）；或用户手动填写 / 显式启用模拟 | 绿色「真实采集」/ 蓝色「手动输入」/ 黄色「模拟数据」 |
 | 重置情报雷达 | **真实采集** | tokenusage.dev 公开 JSON API（`/api/resets`、`/api/antigravity-resets`） | 标明来源、可信度与原始帖子链接 |
 | 个性化额度规划 | 本地计算 | 上述额度 + 用户策略 | — |
 | 异常恢复检测 | 本地计算 | 历史额度快照对比 + 二次采样确认 | 记录在「历史重置记录」 |
 
+安全边界：
+
 - Codex 采集只读、不发送推理请求、不消耗额度、不读取凭证文件、不兑换重置卡。
-- Antigravity 官方 CLI 采集只调用已登录 agy 的只读 `usage --json` 命令（不读取/刷新凭证文件、不调内部接口、不发推理请求、不消耗额度），并自动定位 PATH 中的 `agy` 或 `%LOCALAPPDATA%\magpie-agy-cli\agy.exe`（可用 `ANTIGRAVITY_CLI_PATH` 指定）；返回的每个模型组作为独立额度池。手动输入的数据只用于计算，不会伪装成真实采集；如重置时间已过会标记「数据已过期」。
-- 采集失败时保留上一次成功的数据并标记「数据已过期 / 采集失败」，不会把失败当成额度耗尽。
+- Antigravity 官方 CLI 采集只调用已登录 agy 的只读 `usage --json`（不读取/刷新凭证、不调内部接口、不发推理请求、不消耗额度），自动定位 PATH 中的 `agy` 或 `%LOCALAPPDATA%\magpie-agy-cli\agy.exe`（可用 `ANTIGRAVITY_CLI_PATH` 指定）。
+- 手动输入只用于计算，不会伪装成真实采集；重置时间已过会标记「数据已过期」。
+- 采集失败时保留上一次成功的数据并标记过期，不会把失败当成额度耗尽。
 
 ## 页面
 
-- **总览**：Codex / Antigravity 额度卡片；短周期与周额度进度条（实际剩余填充 + 计划剩余标记 + 应急储备区）；重置倒计时；消耗速度状态（消耗偏慢 / 符合计划 / 消耗偏快 / 消耗过快）；今日剩余建议可用额度；预计重置时剩余；预计耗尽时间（至少 1 小时历史后）；官方重置公告提醒与临时加速开关；最新情报；数据采集状态。
-- **额度规划**：实际剩余曲线 vs 计划剩余曲线（SVG，自绘无图表依赖）、当前时间标记、前中后期策略、每日预算表、历史采样表、重置/异常事件。
+- **总览**：额度卡片（实际剩余填充 + 计划剩余标记 + 应急储备区）、重置倒计时、消耗速度状态（消耗偏慢 / 符合计划 / 消耗偏快 / 消耗过快）、今日剩余建议可用、预计重置时剩余、预计耗尽时间（至少 1 小时历史后）、官方重置公告提醒与临时加速开关、最新情报、采集状态。
+- **额度规划**：实际剩余曲线 vs 计划剩余曲线（自绘 SVG）、当前时间标记、前中后期策略、每日预算表、历史采样表、重置 / 异常事件。
 - **重置情报**：按平台 / 未读筛选；按日期分组的时间线（官方公告经第三方监测转述）；原始公告跳转；标记已读；本机识别的历史重置记录。
-- **设置**：数据采集开关与间隔；AGY 数据来源（手动 / 模拟 / 关闭）；各额度池消耗策略；情报源与间隔；通知开关；主题。
+- **设置**：数据采集开关与间隔；AGY 数据来源（官方 CLI / 手动 / 模拟 / 关闭）；各额度池消耗策略；情报源与间隔；通知开关。主题由右上角按钮即时切换。
 
 ## 规划算法
 
@@ -72,9 +94,35 @@ pnpm build          # vue-tsc 类型检查 + 前端构建
 ## 情报源与署名
 
 - Codex 公告：`https://tokenusage.dev/api/resets`；Antigravity 公告：`https://tokenusage.dev/api/antigravity-resets`。
-- 数据由 tokenusage.dev 监测官方账号公开帖记录，属于**官方公告的第三方监测转述**；`resetType` 为 `automatic` / `banked` / `both` / 未分类，接口不含公告正文与预计重置时间。
+- 数据由 tokenusage.dev 监测官方账号公开帖记录，属于**官方公告的第三方监测转述**；接口不含公告正文与预计重置时间。
 - 复用条件：界面与文档保留署名链接，见总览底部、情报页底部与「数据署名」卡片。
-- 默认每 5 分钟检查一次（数据源自身每 5 分钟轮询，`s-maxage=15`），支持手动刷新。首次同步的历史消息全部标记已读且不通知；之后只有新消息才触发 Windows 系统通知。新情报去重基于 `tokenusage:{platform}:{postId}`。
+- 默认每 5 分钟检查一次（数据源自身每 5 分钟轮询，`s-maxage=15`），支持手动刷新。首次同步的历史消息全部标记已读且不通知；之后只有新消息才触发 Windows 系统通知。去重基于 `tokenusage:{platform}:{postId}`。
+
+## 技术栈与架构
+
+- **前端**：Vue 3 + TypeScript + Vite，单页四视图，无路由库、无 UI 框架，图表为自绘 SVG。
+- **后端**：Rust（Tauri 2）模块化单体；SQLite（rusqlite bundled）存 `kv`、`samples`、`pool_state`、`intel`、`events`；系统托盘常驻。
+- **数据流**：`scheduler` → `engine.run_provider_cycle / run_intel_cycle` → `providers` / `intelligence` → `storage` → 发出 `qr://updated` 事件 → 前端重新拉取视图。
+
+```
+QuotaRadar/
+├─ src/                         Vue 3 + TS 前端
+│  ├─ views/                    Overview / Planner / Intel / Settings
+│  ├─ components/               ProgressBar / LineChart（自绘 SVG）
+│  └─ api.ts / types.ts / format.ts / style.css
+├─ src-tauri/                   Rust 后端（Tauri 2）
+│  └─ src/
+│     ├─ providers/             codex.rs（app-server）、agy.rs（官方 CLI / 手动 / 模拟）
+│     ├─ planner.rs             规划算法 + 单元测试
+│     ├─ events.rs              异常检测 + 二次采样确认
+│     ├─ intelligence/          tokenusage.rs 适配器
+│     ├─ storage.rs             SQLite
+│     ├─ scheduler.rs           后台调度 + 通知
+│     ├─ engine.rs              状态、采集周期、视图组装
+│     └─ commands.rs / lib.rs   Tauri 命令、托盘、窗口事件
+├─ docs/RESEARCH.md             技术调研与实测记录
+└─ docs/screenshots/            README 截图
+```
 
 ## 已知限制
 
@@ -90,23 +138,6 @@ pnpm build          # vue-tsc 类型检查 + 前端构建
 
 见 [`docs/RESEARCH.md`](docs/RESEARCH.md)：参考项目核实、Codex App Server 协议实测、AGY 采集方案对比、情报数据源实测记录。
 
-## 目录结构
+## 许可
 
-```
-QuotaRadar/
-├─ src/                         Vue 3 + TS 前端
-│  ├─ views/                    Overview / Planner / Intel / Settings
-│  ├─ components/               ProgressBar / LineChart（自绘 SVG）
-│  ├─ api.ts / types.ts / format.ts
-├─ src-tauri/                   Rust 后端（Tauri 2）
-│  └─ src/
-│     ├─ providers/             codex.rs（真实采集）、agy.rs（手动/模拟）
-│     ├─ planner.rs             规划算法 + 单元测试
-│     ├─ events.rs              异常检测 + 二次采样确认
-│     ├─ intelligence/          tokenusage.rs 适配器
-│     ├─ storage.rs             SQLite
-│     ├─ scheduler.rs           后台调度 + 通知
-│     ├─ engine.rs              状态、采集周期、视图组装
-│     └─ commands.rs / lib.rs   Tauri 命令、托盘、窗口事件
-└─ docs/RESEARCH.md
-```
+本项目目前未附带开源许可证，默认保留所有权利；如需开源许可请先补充 `LICENSE` 文件。
