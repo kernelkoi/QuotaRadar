@@ -1,0 +1,215 @@
+use crate::models::IntelItem;
+use serde::Deserialize;
+use serde_json::Value;
+
+pub const API_CODEX: &str = "https://tokenusage.dev/api/resets";
+pub const API_AGY: &str = "https://tokenusage.dev/api/antigravity-resets";
+pub const CREDIT_CODEX: &str = "https://tokenusage.dev/resets";
+pub const CREDIT_AGY: &str = "https://tokenusage.dev/antigravity-reset";
+pub const USER_AGENT: &str = "QuotaRadar/0.1 (local desktop quota monitor)";
+
+/// 解析 RFC3339 时间戳为 Unix 秒。支持 Z 与 ±HH:MM 时区。
+pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    let hh: i64 = s[11..13].parse().ok()?;
+    let mm: i64 = s[14..16].parse().ok()?;
+    let ss: i64 = s[17..19].parse().ok()?;
+    let mut rest = &s[19..];
+    if rest.starts_with('.') {
+        let end = rest[1..].find(|c: char| !c.is_ascii_digit()).map(|i| i + 1).unwrap_or(rest.len());
+        rest = &rest[end..];
+    }
+    let offset = match rest {
+        "Z" | "z" | "" => 0,
+        tz if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
+            let sign = if tz.starts_with('-') { -1 } else { 1 };
+            let oh: i64 = tz[1..3].parse().ok()?;
+            let om: i64 = tz[4..6].parse().ok()?;
+            sign * (oh * 3600 + om * 60)
+        }
+        _ => return None,
+    };
+    let days = days_from_civil(y, m, d);
+    Some(days * 86400 + hh * 3600 + mm * 60 + ss - offset)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as i64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+#[derive(Debug, Deserialize)]
+struct Feed {
+    #[serde(default)]
+    resets: Vec<RawReset>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReset {
+    #[serde(default)]
+    post_id: Option<Value>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    posted_at: Option<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    detected_at: Option<String>,
+    #[serde(default)]
+    reset_type: Option<String>,
+}
+
+pub async fn fetch(client: &reqwest::Client, now: i64) -> Result<Vec<IntelItem>, String> {
+    let mut out = Vec::new();
+    let mut errs = Vec::new();
+    for (platform, url) in [("codex", API_CODEX), ("agy", API_AGY)] {
+        match fetch_one(client, platform, url, now).await {
+            Ok(mut v) => out.append(&mut v),
+            Err(e) => errs.push(e),
+        }
+    }
+    if out.is_empty() && !errs.is_empty() {
+        return Err(errs.join("；"));
+    }
+    Ok(out)
+}
+
+async fn fetch_one(client: &reqwest::Client, platform: &str, url: &str, now: i64) -> Result<Vec<IntelItem>, String> {
+    let resp = client
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("{url} 返回 HTTP {}", status.as_u16()));
+    }
+    let feed: Feed = resp.json().await.map_err(|e| format!("解析 {url} 返回失败：{e}"))?;
+    Ok(feed.resets.iter().filter_map(|r| normalize(platform, r, now)).collect())
+}
+
+fn normalize(platform: &str, r: &RawReset, now: i64) -> Option<IntelItem> {
+    let post_id = match r.post_id.as_ref() {
+        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => return None,
+    };
+    let posted_at = r.posted_at.as_deref().and_then(parse_rfc3339)?;
+    let url = r.url.clone().filter(|s| s.starts_with("https://")).unwrap_or_else(|| format!("https://x.com/i/status/{post_id}"));
+    let reset_type = r.reset_type.clone().and_then(|s| match s.as_str() {
+        "automatic" | "banked" | "both" => Some(s),
+        _ => None,
+    });
+    let (platform_label, credit_url) = if platform == "codex" {
+        ("Codex", CREDIT_CODEX)
+    } else {
+        ("Antigravity", CREDIT_AGY)
+    };
+    let (event_type, title) = match reset_type.as_deref() {
+        Some("automatic") => ("official_reset", format!("{platform_label} 官方宣布自动重置")),
+        Some("banked") => ("banked_reset_grant", format!("{platform_label} 官方发放重置卡")),
+        Some("both") => ("official_reset_and_bank", format!("{platform_label} 官方宣布自动重置并发放重置卡")),
+        _ => ("official_announcement", format!("{platform_label} 官方发布额度相关公告")),
+    };
+    let mut summary = match reset_type.as_deref() {
+        Some("automatic") => format!("第三方监测从 {platform_label} 官方账号的公开帖中记录到“自动重置额度”公告。"),
+        Some("banked") => format!("第三方监测从 {platform_label} 官方账号的公开帖中记录到“发放重置卡”公告；发放重置卡本身不会立即恢复额度。"),
+        Some("both") => format!("第三方监测从 {platform_label} 官方账号的公开帖中记录到同时包含“自动重置”和“发放重置卡”的公告。"),
+        _ => format!("第三方监测从 {platform_label} 官方账号的公开帖中记录到额度相关公告（类型未分类）。"),
+    }
+    .to_string();
+    summary.push_str(&format!("公告不代表已覆盖你的账户，请打开原帖核实适用条件；数据来源：{credit_url}"));
+    Some(IntelItem {
+        uid: format!("tokenusage:{platform}:{post_id}"),
+        source: "tokenusage.dev".into(),
+        platform: platform.into(),
+        post_id,
+        url,
+        event_type: event_type.into(),
+        reset_type,
+        title,
+        summary,
+        posted_at,
+        discovered_at: now,
+        credibility: "official_relayed".into(),
+        is_read: false,
+    })
+}
+
+/// 供单元测试与解析验证使用：解析 API 原始 JSON。
+#[allow(dead_code)]
+pub fn parse_feed_json(platform: &str, body: &Value, now: i64) -> Vec<IntelItem> {
+    let feed: Feed = match serde_json::from_value(body.clone()) {
+        Ok(f) => f,
+        Err(_) => return vec![],
+    };
+    feed.resets.iter().filter_map(|r| normalize(platform, r, now)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalizes_reset_types() {
+        let body = json!({
+            "source": "https://tokenusage.dev/resets",
+            "generatedAt": "2026-12-17T01:06:42.777Z",
+            "resets": [
+                { "postId": "111", "url": "https://x.com/i/status/111", "postedAt": "2026-12-11T21:00:18.000Z", "detectedAt": "2026-12-11T21:01:11.653Z", "resetType": "automatic" },
+                { "postId": "222", "url": "https://x.com/i/status/222", "postedAt": "2026-12-03T07:47:17.000Z", "detectedAt": "2026-12-03T07:48:25.335Z", "resetType": "banked" },
+                { "postId": "333", "url": "https://x.com/i/status/333", "postedAt": "2026-12-01T00:00:00.000Z", "detectedAt": "2026-12-01T00:00:00.000Z", "resetType": "both" },
+                { "postId": "444", "url": "https://x.com/i/status/444", "postedAt": "2026-11-01T00:00:00.000Z", "detectedAt": "2026-11-01T00:00:00.000Z", "resetType": null }
+            ]
+        });
+        let items = parse_feed_json("codex", &body, 1_797_469_700);
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].uid, "tokenusage:codex:111");
+        assert_eq!(items[0].event_type, "official_reset");
+        assert_eq!(items[0].reset_type.as_deref(), Some("automatic"));
+        assert_eq!(items[1].event_type, "banked_reset_grant");
+        assert_eq!(items[2].event_type, "official_reset_and_bank");
+        assert_eq!(items[3].event_type, "official_announcement");
+        assert!(items[3].reset_type.is_none());
+        assert_eq!(items[0].credibility, "official_relayed");
+        assert!(!items[0].is_read);
+        assert!(items[0].summary.contains("tokenusage.dev/resets"));
+    }
+
+    #[test]
+    fn agy_platform_and_missing_fields() {
+        let body = json!({
+            "resets": [
+                { "postId": 555, "postedAt": "2026-12-05T22:05:13.000Z", "resetType": "automatic" },
+                { "postedAt": "2026-12-05T22:05:13.000Z", "resetType": "automatic" },
+                { "postId": "556", "postedAt": "not-a-date", "resetType": "automatic" }
+            ]
+        });
+        let items = parse_feed_json("agy", &body, 100);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].platform, "agy");
+        assert_eq!(items[0].url, "https://x.com/i/status/555");
+        assert!(items[0].title.contains("Antigravity"));
+        assert!(items[0].summary.contains("antigravity-reset"));
+    }
+}

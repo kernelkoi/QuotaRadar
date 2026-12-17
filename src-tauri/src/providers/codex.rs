@@ -1,0 +1,366 @@
+use crate::models::{PoolSnapshot, QuotaWindow, ResetCredit, ResetCredits};
+use serde_json::Value;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+
+const READ_TIMEOUT: Duration = Duration::from_secs(25);
+const WINDOW_SHORT: i64 = 300;
+const WINDOW_WEEKLY: i64 = 10080;
+
+/// 通过官方 `codex app-server` 的只读接口 `account/rateLimits/read` 读取额度。
+/// 不读取凭证文件、不发送推理请求、不兑换重置卡。
+pub async fn collect() -> Result<Vec<PoolSnapshot>, String> {
+    let now = crate::engine::now_ts();
+    let raw = tokio::time::timeout(READ_TIMEOUT, read_via_app_server())
+        .await
+        .map_err(|_| "读取 Codex 额度超时（app-server 未在 25 秒内返回）".to_string())??;
+    parse_rate_limits(&raw, now)
+}
+
+async fn read_via_app_server() -> Result<Value, String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "codex", "app-server"]);
+        // 隐藏子进程控制台窗口，避免每次采集时闪出黑色终端
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new("codex");
+        c.arg("app-server");
+        c
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动 codex app-server：{e}。请确认已安装 Codex CLI 并在 PATH 中"))?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take().ok_or("无法打开 app-server 输入流")?;
+    let stdout = child.stdout.take().ok_or("无法打开 app-server 输出流")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    async fn send(stdin: &mut tokio::process::ChildStdin, v: Value) -> Result<(), String> {
+        let mut s = v.to_string();
+        s.push('\n');
+        stdin.write_all(s.as_bytes()).await.map_err(|e| format!("写入 app-server 失败：{e}"))
+    }
+
+    send(
+        &mut stdin,
+        serde_json::json!({
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "quotaradar", "title": "QuotaRadar", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": null
+            }
+        }),
+    )
+    .await?;
+
+    let mut got_init = false;
+    let mut result: Option<Result<Value, String>> = None;
+    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
+    loop {
+        let next = tokio::time::timeout_at(deadline, lines.next_line()).await;
+        let line = match next {
+            Err(_) => break,
+            Ok(Ok(Some(l))) => l,
+            Ok(Ok(None)) => {
+                if result.is_none() {
+                    result = Some(Err("Codex app-server 提前退出，请检查本机 Codex 登录状态".into()));
+                }
+                break;
+            }
+            Ok(Err(e)) => {
+                result = Some(Err(format!("读取 app-server 输出失败：{e}")));
+                break;
+            }
+        };
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let id = msg.get("id").and_then(|v| v.as_i64());
+        match id {
+            Some(1) if !got_init => {
+                if let Some(err) = msg.get("error") {
+                    result = Some(Err(format!("Codex app-server 初始化失败：{}", short_json(err))));
+                    break;
+                }
+                got_init = true;
+                send(&mut stdin, serde_json::json!({ "method": "initialized" })).await?;
+                send(
+                    &mut stdin,
+                    serde_json::json!({
+                        "id": 2,
+                        "method": "account/rateLimits/read",
+                        "params": { "excludeResetCreditDetails": false }
+                    }),
+                )
+                .await?;
+            }
+            Some(2) => {
+                if let Some(err) = msg.get("error") {
+                    result = Some(Err(format!("读取 Codex 额度被拒绝：{}", short_json(err))));
+                } else {
+                    result = Some(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                }
+                break;
+            }
+            _ => {} // 通知（如 account/rateLimits/updated、remoteControl 状态）忽略
+        }
+    }
+
+    // 主动结束子进程（Windows 下连同 cmd 子进程树一起结束）
+    let _ = stdin.shutdown().await;
+    let _ = child.start_kill();
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+
+    match result {
+        Some(r) => r,
+        None => Err("Codex app-server 未返回额度数据".into()),
+    }
+}
+
+fn short_json(v: &Value) -> String {
+    let s = v.to_string();
+    s.chars().take(200).collect()
+}
+
+/// 解析 `account/rateLimits/read` 的返回结果。
+pub fn parse_rate_limits(raw: &Value, now: i64) -> Result<Vec<PoolSnapshot>, String> {
+    let account_hint = raw
+        .get("accountId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let tail: String = s.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+            format!("…{tail}")
+        });
+
+    let credits = parse_reset_credits(raw.get("rateLimitResetCredits"));
+
+    let mut buckets: Vec<(String, &Value)> = Vec::new();
+    if let Some(map) = raw.get("rateLimitsByLimitId").and_then(|v| v.as_object()) {
+        for (k, v) in map {
+            if v.is_object() {
+                buckets.push((k.clone(), v));
+            }
+        }
+    }
+    if buckets.is_empty() {
+        if let Some(rl) = raw.get("rateLimits").filter(|v| v.is_object()) {
+            let id = rl.get("limitId").and_then(|v| v.as_str()).unwrap_or("codex").to_string();
+            buckets.push((id, rl));
+        }
+    }
+    buckets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let multi = buckets.len() > 1;
+    let mut out = Vec::new();
+    for (limit_id, b) in buckets {
+        let mut windows: Vec<QuotaWindow> = Vec::new();
+        for key in ["primary", "secondary"] {
+            if let Some(w) = b.get(key).filter(|v| v.is_object()) {
+                if let Some(qw) = parse_window(w) {
+                    windows.push(qw);
+                }
+            }
+        }
+        if windows.is_empty() {
+            continue;
+        }
+        windows.sort_by_key(|w| w.window_minutes.unwrap_or(i64::MAX));
+        let limit_name = b.get("limitName").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let pool_label = match (limit_name, multi) {
+            (Some(n), _) => format!("Codex · {n}"),
+            (None, true) => format!("Codex · {limit_id}"),
+            (None, false) => "Codex".to_string(),
+        };
+        out.push(PoolSnapshot {
+            platform: "codex".into(),
+            pool_id: format!("codex:{limit_id}"),
+            pool_label,
+            plan_type: b.get("planType").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            account_hint: account_hint.clone(),
+            windows,
+            reset_credits: credits.clone(),
+            captured_at: now,
+            source: "codex-app-server".into(),
+            is_real: true,
+            status: "ok".into(),
+            error: None,
+        });
+    }
+    if out.is_empty() {
+        return Err("Codex 未返回可用的额度窗口".into());
+    }
+    Ok(out)
+}
+
+fn parse_window(w: &Value) -> Option<QuotaWindow> {
+    let used = w.get("usedPercent").and_then(|v| v.as_f64())?;
+    let used = used.clamp(0.0, 100.0);
+    let mins = w.get("windowDurationMins").and_then(|v| v.as_i64()).filter(|m| *m > 0);
+    let resets_at = w.get("resetsAt").and_then(|v| v.as_i64());
+    let (kind, label) = match mins {
+        Some(m) if m == WINDOW_SHORT => ("short".to_string(), "5 小时额度".to_string()),
+        Some(m) if m == WINDOW_WEEKLY => ("weekly".to_string(), "周额度".to_string()),
+        Some(m) => {
+            let hours = m as f64 / 60.0;
+            let text = if hours >= 48.0 {
+                format!("{:.0} 天额度", hours / 24.0)
+            } else if (hours.fract()).abs() < 1e-6 {
+                format!("{:.0} 小时额度", hours)
+            } else {
+                format!("{:.1} 小时额度", hours)
+            };
+            if m <= 1440 { ("short".to_string(), text) } else { ("weekly".to_string(), text) }
+        }
+        None => ("other".to_string(), "额度窗口".to_string()),
+    };
+    Some(QuotaWindow {
+        kind,
+        label,
+        used_percent: used,
+        remaining_percent: 100.0 - used,
+        window_minutes: mins,
+        resets_at,
+    })
+}
+
+fn parse_reset_credits(v: Option<&Value>) -> Option<ResetCredits> {
+    let v = v?;
+    if !v.is_object() {
+        return None;
+    }
+    let available_count = v.get("availableCount").and_then(|x| x.as_i64()).unwrap_or(0);
+    let mut credits = Vec::new();
+    if let Some(arr) = v.get("credits").and_then(|x| x.as_array()) {
+        for c in arr {
+            let status = c.get("status").and_then(|x| x.as_str()).unwrap_or("unknown").to_string();
+            if status != "available" {
+                continue;
+            }
+            credits.push(ResetCredit {
+                id: c.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                title: c.get("title").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                description: c.get("description").and_then(|x| x.as_str()).map(|s| s.to_string()),
+                status,
+                granted_at: c.get("grantedAt").and_then(|x| x.as_i64()),
+                expires_at: c.get("expiresAt").and_then(|x| x.as_i64()),
+            });
+        }
+    }
+    credits.sort_by_key(|c| c.expires_at.unwrap_or(i64::MAX));
+    Some(ResetCredits { available_count, credits })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample() -> Value {
+        json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "limitId": "codex", "limitName": null, "normalModelSlug": null,
+                "primary": { "usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1797487769i64 },
+                "secondary": { "usedPercent": 16, "windowDurationMins": 10080, "resetsAt": 1797988311i64 },
+                "credits": { "hasCredits": false, "unlimited": false, "balance": "0" },
+                "individualLimit": null, "spendControlReached": false, "planType": "plus", "rateLimitReachedType": null
+            },
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "limitId": "codex", "limitName": null, "normalModelSlug": null,
+                    "primary": { "usedPercent": 12, "windowDurationMins": 300, "resetsAt": 1797487769i64 },
+                    "secondary": { "usedPercent": 16, "windowDurationMins": 10080, "resetsAt": 1797988311i64 },
+                    "credits": { "hasCredits": false, "unlimited": false, "balance": "0" },
+                    "individualLimit": null, "spendControlReached": false, "planType": "plus", "rateLimitReachedType": null
+                }
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 1,
+                "credits": [
+                    { "id": "RateLimitResetCredit_x", "resetType": "codexRateLimits", "status": "available",
+                      "grantedAt": 1795674404i64, "expiresAt": 1798266404i64,
+                      "title": "Full reset (Weekly + 5 hr)", "description": "d" },
+                    { "id": "RateLimitResetCredit_y", "resetType": "codexRateLimits", "status": "redeemed",
+                      "grantedAt": 1, "expiresAt": 2 }
+                ]
+            },
+            "accountId": "2609f424-0900-4b20-a89a-813a076605b0",
+            "rateLimitUpsell": null
+        })
+    }
+
+    #[test]
+    fn parses_real_shape() {
+        let pools = parse_rate_limits(&sample(), 1_797_400_000).unwrap();
+        assert_eq!(pools.len(), 1);
+        let p = &pools[0];
+        assert_eq!(p.pool_id, "codex:codex");
+        assert_eq!(p.plan_type.as_deref(), Some("plus"));
+        assert_eq!(p.account_hint.as_deref(), Some("…6605b0"));
+        assert!(p.is_real);
+        assert_eq!(p.windows.len(), 2);
+        // 按窗口时长升序：短周期在前
+        assert_eq!(p.windows[0].kind, "short");
+        assert_eq!(p.windows[0].label, "5 小时额度");
+        assert_eq!(p.windows[0].remaining_percent, 88.0);
+        assert_eq!(p.windows[0].window_minutes, Some(300));
+        assert_eq!(p.windows[1].kind, "weekly");
+        assert_eq!(p.windows[1].label, "周额度");
+        assert_eq!(p.windows[1].remaining_percent, 84.0);
+        let credits = p.reset_credits.as_ref().unwrap();
+        assert_eq!(credits.available_count, 1);
+        assert_eq!(credits.credits.len(), 1); // redeemed 的不展示
+        assert_eq!(credits.credits[0].expires_at, Some(1798266404));
+        assert_eq!(credits.credits[0].title.as_deref(), Some("Full reset (Weekly + 5 hr)"));
+    }
+
+    #[test]
+    fn parses_multiple_buckets_and_odd_windows() {
+        let raw = json!({
+            "rateLimitsByLimitId": {
+                "codex": { "primary": { "usedPercent": 10, "windowDurationMins": 300, "resetsAt": 100 } },
+                "codex_other": { "limitName": "Other", "primary": { "usedPercent": 110, "windowDurationMins": 1440, "resetsAt": 200 } }
+            }
+        });
+        let pools = parse_rate_limits(&raw, 50).unwrap();
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0].pool_label, "Codex · codex");
+        assert_eq!(pools[1].pool_label, "Codex · Other");
+        // usedPercent 超过 100 截断到 100
+        assert_eq!(pools[1].windows[0].remaining_percent, 0.0);
+        assert_eq!(pools[1].windows[0].kind, "short");
+        assert!(pools[0].reset_credits.is_none());
+    }
+
+    #[test]
+    fn empty_result_is_error() {
+        let raw = json!({ "rateLimits": null });
+        assert!(parse_rate_limits(&raw, 0).is_err());
+    }
+}

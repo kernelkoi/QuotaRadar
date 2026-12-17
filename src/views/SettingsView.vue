@@ -1,0 +1,423 @@
+<script setup lang="ts">
+import { computed, nextTick, reactive, ref, watch } from 'vue';
+import type { Dashboard, PlanConfig, Settings } from '../types';
+import { api } from '../api';
+import { toLocalInput, fromLocalInput, clamp, fmtShortDateTime } from '../format';
+
+const props = defineProps<{ dashboard: Dashboard; now: number }>();
+const emit = defineEmits<{ (e: 'refresh'): void }>();
+
+function defaultPlan(): PlanConfig {
+  return {
+    mode: 'front_loaded',
+    phases: [
+      { key: 'early', label: '前期', days: 2, share_percent: 45 },
+      { key: 'middle', label: '中期', days: 3, share_percent: 38 },
+      { key: 'late', label: '后期', days: 2, share_percent: 17 },
+    ],
+    reserve_percent: 5,
+    deviation_threshold_percent: 5,
+    temp_boost: false,
+  };
+}
+
+function clone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T;
+}
+
+const local = reactive<Settings>(clone(props.dashboard.settings));
+const dirty = ref(false);
+const saving = ref(false);
+const toast = ref('');
+let ready = false;
+let toastTimer: number | undefined;
+
+function showToast(msg: string) {
+  toast.value = msg;
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => (toast.value = ''), 2400);
+}
+
+function ensurePlans() {
+  for (const p of props.dashboard.pools) {
+    const id = p.snapshot.pool_id;
+    if (!local.plans[id]) {
+      local.plans[id] = clone(p.windows[0]?.plan ?? defaultPlan());
+    }
+  }
+}
+
+function syncFrom(s: Settings) {
+  ready = false;
+  Object.assign(local, clone(s));
+  ensurePlans();
+  // 预置尚未采集的 AGY 策略，避免渲染时改写导致误判为“有未保存修改”
+  if (local.agy_mode === 'manual' && !local.plans['agy:default']) local.plans['agy:default'] = defaultPlan();
+  if (local.agy_mode === 'mock' && !local.plans['agy:mock']) local.plans['agy:mock'] = defaultPlan();
+  dirty.value = false;
+  nextTick(() => {
+    ready = true;
+  });
+}
+
+// 首次与外部（如托盘刷新）更新时同步；有未保存修改时不覆盖
+watch(
+  () => props.dashboard.settings,
+  (s) => {
+    if (!dirty.value) syncFrom(s);
+  },
+  { immediate: true, deep: true }
+);
+watch(
+  () => props.dashboard.pools.map((p) => p.snapshot.pool_id),
+  () => ensurePlans(),
+  { immediate: true }
+);
+
+watch(
+  local,
+  () => {
+    if (ready && !saving.value) dirty.value = true;
+  },
+  { deep: true }
+);
+
+const editingPlans = computed(() => {
+  const list = props.dashboard.pools.map((p) => ({
+    id: p.snapshot.pool_id,
+    label: p.snapshot.pool_label,
+    platform: p.snapshot.platform,
+    source:
+      p.snapshot.source === 'codex-app-server' || p.snapshot.source === 'agy-cli' ? '真实采集' : p.snapshot.source === 'manual' ? '手动输入' : '模拟数据',
+  }));
+  if (local.agy_mode === 'manual' && !list.some((x) => x.id === 'agy:default')) {
+    list.push({ id: 'agy:default', label: 'Antigravity', platform: 'agy', source: '手动输入（尚未填写数据）' });
+  }
+  if (local.agy_mode === 'mock' && !list.some((x) => x.id === 'agy:mock')) {
+    list.push({ id: 'agy:mock', label: 'Antigravity', platform: 'agy', source: '模拟数据' });
+  }
+  return list;
+});
+
+function planOf(id: string): PlanConfig {
+  if (!local.plans[id]) local.plans[id] = defaultPlan();
+  return local.plans[id];
+}
+
+function shareSum(plan: PlanConfig): number {
+  return plan.phases.reduce((a, b) => a + (Number(b.share_percent) || 0), 0);
+}
+
+function daySum(plan: PlanConfig): number {
+  return plan.phases.reduce((a, b) => a + (Number(b.days) || 0), 0);
+}
+
+function numOrNull(v: unknown): number | null {
+  if (v === '' || v === null || v === undefined) return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function sanitizeForSave(): Settings {
+  const s = clone(local);
+  s.refresh_provider_minutes = clamp(Math.round(Number(s.refresh_provider_minutes) || 5), 1, 240);
+  s.refresh_intel_minutes = clamp(Math.round(Number(s.refresh_intel_minutes) || 5), 5, 240);
+  s.agy_manual.short_remaining_percent = numOrNull(s.agy_manual.short_remaining_percent);
+  s.agy_manual.weekly_remaining_percent = numOrNull(s.agy_manual.weekly_remaining_percent);
+  s.agy_manual.short_window_minutes = numOrNull(s.agy_manual.short_window_minutes) ?? 300;
+  s.agy_manual.weekly_window_minutes = numOrNull(s.agy_manual.weekly_window_minutes) ?? 10080;
+  s.agy_manual.short_resets_at = numOrNull(s.agy_manual.short_resets_at);
+  s.agy_manual.weekly_resets_at = numOrNull(s.agy_manual.weekly_resets_at);
+  if (s.agy_manual.short_remaining_percent !== null) s.agy_manual.short_remaining_percent = clamp(s.agy_manual.short_remaining_percent, 0, 100);
+  if (s.agy_manual.weekly_remaining_percent !== null) s.agy_manual.weekly_remaining_percent = clamp(s.agy_manual.weekly_remaining_percent, 0, 100);
+  for (const plan of Object.values(s.plans)) {
+    plan.mode = plan.mode === 'uniform' ? 'uniform' : 'front_loaded';
+    for (const ph of plan.phases) {
+      ph.days = clamp(Number(ph.days) || 1, 0.1, 60);
+      ph.share_percent = clamp(Number(ph.share_percent) || 0, 0, 100);
+    }
+    plan.reserve_percent = clamp(Number(plan.reserve_percent) || 0, 0, 50);
+    plan.deviation_threshold_percent = clamp(Number(plan.deviation_threshold_percent) || 0, 0, 50);
+  }
+  return s;
+}
+
+async function save() {
+  saving.value = true;
+  try {
+    const saved = await api.saveSettings(sanitizeForSave());
+    syncFrom(saved);
+    showToast('设置已保存并立即生效');
+  } catch (e) {
+    showToast('保存失败：' + String(e));
+  } finally {
+    saving.value = false;
+  }
+}
+
+function resetLocal() {
+  api.dashboard().then((d) => {
+    syncFrom(d.settings);
+    showToast('已恢复为已保存的设置');
+  });
+}
+
+// 主题由右上角按钮即时切换；即使本页有未保存修改，也让草稿同步最新主题，避免保存时覆盖
+watch(
+  () => props.dashboard.settings.theme,
+  (t) => {
+    if (local.theme === t) return;
+    const prev = saving.value;
+    saving.value = true;
+    local.theme = t;
+    nextTick(() => {
+      saving.value = prev;
+    });
+  }
+);
+
+function fillAgyNow(kind: 'short' | 'weekly') {
+  // 便捷：把重置时间设为当前时间 + 一个周期
+  const mins = kind === 'short' ? numOrNull(local.agy_manual.short_window_minutes) ?? 300 : numOrNull(local.agy_manual.weekly_window_minutes) ?? 10080;
+  const t = props.now + mins * 60;
+  if (kind === 'short') local.agy_manual.short_resets_at = t;
+  else local.agy_manual.weekly_resets_at = t;
+}
+
+async function togglePoolBoost(id: string) {
+  const plan = planOf(id);
+  plan.temp_boost = !plan.temp_boost;
+}
+</script>
+
+<template>
+  <div>
+    <div class="settings-grid">
+      <!-- 左列 -->
+      <div>
+        <!-- 数据采集 -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">数据采集</div>
+            <button class="btn btn-sm" @click="emit('refresh')">立即采集</button>
+          </div>
+          <div class="form-row">
+            <div>
+              <div class="label">启用 OpenAI GPT / Codex 真实采集</div>
+              <div class="desc">通过官方 <code>codex app-server</code> 的只读接口 <code>account/rateLimits/read</code> 读取；不读取凭证、不发推理请求、不兑换重置卡。</div>
+            </div>
+            <button class="switch" :class="{ on: local.codex_enabled }" @click="local.codex_enabled = !local.codex_enabled"></button>
+          </div>
+          <div class="form-row">
+            <div>
+              <div class="label">额度采集间隔</div>
+              <div class="desc">日常监控默认 5 分钟；检测到异常恢复时会 15 秒后二次采样确认。</div>
+            </div>
+            <div class="row">
+              <input class="input sm" type="number" min="1" max="240" v-model.number="local.refresh_provider_minutes" />
+              <span class="small muted">分钟</span>
+            </div>
+          </div>
+          <div class="small muted" v-for="rt in dashboard.runtime.providers" :key="rt.platform">
+            {{ rt.platform === 'codex' ? 'Codex' : 'Antigravity' }} 状态：{{ rt.state === 'ok' ? '正常' : rt.state === 'error' ? '采集失败' : rt.state === 'disabled' ? '已关闭' : rt.state === 'unconfigured' ? '未配置' : rt.state }}
+            <template v-if="rt.last_success_at"> · 最近成功 {{ fmtShortDateTime(rt.last_success_at) }}</template>
+            <template v-if="rt.message"> · {{ rt.message }}</template>
+          </div>
+        </div>
+
+        <!-- Antigravity -->
+        <div class="card">
+          <div class="card-head"><div class="card-title">Antigravity（AGY）数据来源</div></div>
+          <div class="radio-cards">
+            <button class="radio-card" :class="{ on: local.agy_mode === 'cli' }" @click="local.agy_mode = 'cli'">
+              <div class="t">官方 CLI 采集（推荐）</div>
+              <div class="d">调用已登录的 agy 只读命令 usage --json，界面标记“真实采集”</div>
+            </button>
+            <button class="radio-card" :class="{ on: local.agy_mode === 'manual' }" @click="local.agy_mode = 'manual'">
+              <div class="t">手动输入</div>
+              <div class="d">自行填写剩余额度，界面会标记“手动输入”</div>
+            </button>
+            <button class="radio-card" :class="{ on: local.agy_mode === 'mock' }" @click="local.agy_mode = 'mock'">
+              <div class="t">模拟数据</div>
+              <div class="d">仅用于体验规划流程，会明确标记“模拟数据”</div>
+            </button>
+            <button class="radio-card" :class="{ on: local.agy_mode === 'off' }" @click="local.agy_mode = 'off'">
+              <div class="t">关闭</div>
+              <div class="d">不显示 Antigravity 卡片</div>
+            </button>
+          </div>
+          <div class="note-box" style="margin: 10px 0 0">
+            出于安全考虑，QuotaRadar 不读取 Antigravity 的本地登录凭证 / keyring，也不调用其内部接口。官方 CLI 采集只调用 agy 自带的只读 <code>usage --json</code> 命令（需 agy ≥ 1.5.22 并已登录）。
+          </div>
+          <div v-if="local.agy_mode === 'cli'" class="small muted" style="margin-top: 10px">
+            自动查找 PATH 中的 <code>agy</code> 或 <code>%LOCALAPPDATA%\magpie-agy-cli\agy.exe</code>（可用环境变量 <code>ANTIGRAVITY_CLI_PATH</code> 指定）。返回的每个模型组（Gemini Models、Claude and GPT models）作为独立额度池，各自包含 5 小时与周额度；满额窗口可能没有重置时间。
+          </div>
+
+          <template v-if="local.agy_mode === 'manual'">
+            <div class="section" style="margin-top: 12px">
+              <h4>短周期（默认 5 小时）</h4>
+              <div class="row wrap">
+                <div class="field">
+                  <label>剩余额度 (%)</label>
+                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 70" v-model.number="local.agy_manual.short_remaining_percent" />
+                </div>
+                <div class="field">
+                  <label>窗口时长（分钟）</label>
+                  <input class="input sm" type="number" min="1" v-model.number="local.agy_manual.short_window_minutes" />
+                </div>
+                <div class="field" style="flex: 1; min-width: 190px">
+                  <label>重置时间</label>
+                  <input class="input" type="datetime-local" :value="toLocalInput(local.agy_manual.short_resets_at)" @input="local.agy_manual.short_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
+                </div>
+                <button class="btn btn-sm" @click="fillAgyNow('short')">设为现在 + 1 周期</button>
+              </div>
+            </div>
+            <div class="section">
+              <h4>周额度（默认 7 天）</h4>
+              <div class="row wrap">
+                <div class="field">
+                  <label>剩余额度 (%)</label>
+                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 40" v-model.number="local.agy_manual.weekly_remaining_percent" />
+                </div>
+                <div class="field">
+                  <label>窗口时长（分钟）</label>
+                  <input class="input sm" type="number" min="1" v-model.number="local.agy_manual.weekly_window_minutes" />
+                </div>
+                <div class="field" style="flex: 1; min-width: 190px">
+                  <label>重置时间</label>
+                  <input class="input" type="datetime-local" :value="toLocalInput(local.agy_manual.weekly_resets_at)" @input="local.agy_manual.weekly_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
+                </div>
+                <button class="btn btn-sm" @click="fillAgyNow('weekly')">设为现在 + 1 周期</button>
+              </div>
+            </div>
+            <div class="small muted">保存后立即按手动数据计算计划；若重置时间已过，卡片会标记“手动数据已过期”而不是当作额度耗尽。</div>
+          </template>
+          <div v-else-if="local.agy_mode === 'mock'" class="small muted" style="margin-top: 10px">
+            模拟数据随真实时间推进（短周期 5 小时 / 周额度 7 天），卡片与规划页均会显示“模拟数据”标记。
+          </div>
+        </div>
+
+        <!-- 情报源 -->
+        <div class="card">
+          <div class="card-head"><div class="card-title">重置情报数据源</div></div>
+          <div class="form-row">
+            <div>
+              <div class="label">tokenusage.dev 公开 JSON API</div>
+              <div class="desc">官方账号重置公告的第三方监测记录（Codex / Antigravity）。只读、无需密钥；展示时保留来源署名链接。</div>
+            </div>
+            <button class="switch" :class="{ on: local.tokenusage_enabled }" @click="local.tokenusage_enabled = !local.tokenusage_enabled"></button>
+          </div>
+          <div class="form-row">
+            <div>
+              <div class="label">情报检查间隔</div>
+              <div class="desc">默认 5 分钟；低于 5 分钟会按 5 分钟处理，以遵守数据源访问频率限制。</div>
+            </div>
+            <div class="row">
+              <input class="input sm" type="number" min="5" max="240" v-model.number="local.refresh_intel_minutes" />
+              <span class="small muted">分钟</span>
+            </div>
+          </div>
+          <div class="small muted">
+            最近检查：{{ fmtShortDateTime(dashboard.runtime.intel_last_poll_at) }}
+            <template v-if="dashboard.runtime.intel_error"> · <span style="color: var(--bad)">{{ dashboard.runtime.intel_error }}</span></template>
+          </div>
+        </div>
+      </div>
+
+      <!-- 右列 -->
+      <div>
+        <!-- 额度分配策略 -->
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">各平台 / 额度池消耗策略</div>
+            <span class="small muted">默认：前期 45% / 中期 38% / 后期 17%</span>
+          </div>
+          <div v-if="editingPlans.length === 0" class="small muted">
+            暂无可编辑的额度池。新额度池默认使用：前期 2 天 45%、中期 3 天 38%、后期 2 天 17%，对应每日 25/20/15/13/10/9/8%。
+          </div>
+          <div v-for="p in editingPlans" :key="p.id" class="card" style="margin-top: 10px; box-shadow: none; background: var(--panel-2); padding: 12px 14px">
+            <div class="row wrap" style="margin-bottom: 8px">
+              <b>{{ p.label }}</b>
+              <span class="pill" :class="p.source === '模拟数据' ? 'warn' : p.source === '手动输入' ? 'info' : 'ok'">{{ p.source }}</span>
+              <span class="spacer"></span>
+              <div class="seg">
+                <button :class="{ on: planOf(p.id).mode === 'front_loaded' }" @click="planOf(p.id).mode = 'front_loaded'">前置消耗</button>
+                <button :class="{ on: planOf(p.id).mode === 'uniform' }" @click="planOf(p.id).mode = 'uniform'">均匀消耗</button>
+              </div>
+            </div>
+            <template v-if="planOf(p.id).mode === 'front_loaded'">
+              <div class="phase-edit" v-for="ph in planOf(p.id).phases" :key="ph.key">
+                <span class="small">{{ ph.label }}</span>
+                <div class="row">
+                  <input class="input sm" type="number" step="0.5" min="0.1" max="60" v-model.number="ph.days" />
+                  <span class="small muted">天</span>
+                </div>
+                <div class="row">
+                  <input class="input sm" type="number" step="1" min="0" max="100" v-model.number="ph.share_percent" />
+                  <span class="small muted">%</span>
+                </div>
+              </div>
+              <div class="small" :class="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01 ? '' : 'muted'" :style="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01 ? 'color: var(--warn)' : ''">
+                占比合计 {{ shareSum(planOf(p.id)).toFixed(1) }}%，共 {{ daySum(planOf(p.id)).toFixed(1) }} 天<template v-if="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01">（保存时自动归一化到 100%）</template>
+              </div>
+            </template>
+            <div class="small muted" v-else>均匀消耗：按周期进度线性消耗，不受前中后期比例影响（占比合计 {{ shareSum(planOf(p.id)).toFixed(0) }}% 仅保留不生效）。</div>
+            <div class="row wrap" style="margin-top: 10px">
+              <div class="field">
+                <label>应急储备比例 (%)</label>
+                <input class="input sm" type="number" min="0" max="50" step="1" v-model.number="planOf(p.id).reserve_percent" />
+              </div>
+              <div class="field">
+                <label>消耗偏差预警阈值 (pp)</label>
+                <input class="input sm" type="number" min="0" max="50" step="1" v-model.number="planOf(p.id).deviation_threshold_percent" />
+              </div>
+              <div class="field" style="flex: 1"></div>
+              <div class="row">
+                <span class="small muted">临时加速消耗</span>
+                <button class="switch" :class="{ on: planOf(p.id).temp_boost }" @click="togglePoolBoost(p.id)"></button>
+              </div>
+            </div>
+            <div class="small faint" style="margin-top: 6px">应急储备与预警阈值分开计算：偏差超过阈值记为偏快/偏慢；实际剩余跌破储备或按平均速度预计会跌破储备时记为“消耗过快”。</div>
+          </div>
+        </div>
+
+        <!-- 通知 -->
+        <div class="card">
+          <div class="card-head"><div class="card-title">系统通知</div></div>
+          <div class="checkline">
+            <button class="switch" :class="{ on: local.notifications.enabled }" @click="local.notifications.enabled = !local.notifications.enabled"></button>
+            <span>启用 Windows 系统通知</span>
+          </div>
+          <div class="checkline">
+            <button class="switch" :class="{ on: local.notifications.intel_new }" @click="local.notifications.intel_new = !local.notifications.intel_new" :disabled="!local.notifications.enabled"></button>
+            <span>发现新重置情报时提醒</span>
+          </div>
+          <div class="checkline">
+            <button class="switch" :class="{ on: local.notifications.anomaly }" @click="local.notifications.anomaly = !local.notifications.anomaly" :disabled="!local.notifications.enabled"></button>
+            <span>疑似提前重置 / 额度恢复等异常时提醒（二次采样确认后）</span>
+          </div>
+          <div class="small muted">首次同步情报历史时不会产生通知。关闭窗口后程序留在系统托盘继续后台调度。</div>
+        </div>
+
+        <!-- 外观 -->
+        <div class="card">
+          <div class="card-head"><div class="card-title">外观</div></div>
+          <div class="form-row">
+            <div>
+              <div class="label">主题</div>
+              <div class="desc">使用右上角的太阳 / 月亮按钮即可在浅色与深色之间即时切换，无需保存设置。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="save-bar">
+      <button class="btn btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存设置' }}</button>
+      <button class="btn" :disabled="saving" @click="resetLocal">放弃修改</button>
+      <span class="small" :class="dirty ? '' : 'muted'" :style="dirty ? 'color: var(--warn)' : ''">{{ dirty ? '有未保存的修改' : '当前设置已保存' }}</span>
+    </div>
+
+    <div v-if="toast" class="toast">{{ toast }}</div>
+  </div>
+</template>

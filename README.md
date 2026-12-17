@@ -1,0 +1,112 @@
+# QuotaRadar
+
+AI 额度管理与重置情报雷达（Demo）。一个本地运行、默认只读的轻量 Windows 桌面工具（Tauri 2 + Rust + Vue 3 + TypeScript + SQLite），解决三个问题：
+
+1. **Quota Monitor**：我现在还有多少 AI 额度？
+2. **Quota Planner**：按照我的使用计划，现在应该消耗多少额度？
+3. **Quota Radar**：官方是否可能额外重置额度，我能否提前获知？
+
+独立项目，不共享 QuotaPilot 的业务代码。
+
+## 快速开始
+
+环境要求：Windows 11、Node.js ≥ 20 + pnpm、Rust（MSVC 工具链）、WebView2 Runtime、已登录的 Codex CLI（`codex` 在 PATH 中）。
+
+```bash
+# 开发模式（热更新）
+pnpm install
+pnpm tauri dev
+
+# 生产构建（不打安装包）
+pnpm tauri build --no-bundle
+# 产物：src-tauri\target\release\quotaradar.exe
+```
+
+运行测试：
+
+```bash
+cd src-tauri
+cargo test          # 40 个后端单元测试（规划算法、异常检测、解析器、存储）
+cd ..
+pnpm build          # vue-tsc 类型检查 + 前端构建
+```
+
+本地数据位置：`%APPDATA%\dev.quotaradar.app\quotaradar.db`（SQLite，WAL 模式）。删除该目录即可重置全部本地数据。
+
+## 功能与数据真实性
+
+| 功能 | 状态 | 数据来源 | UI 标记 |
+| --- | --- | --- | --- |
+| Codex 额度监控（短周期 + 周额度 + 重置卡） | **真实采集** | 官方 `codex app-server` 只读 JSON-RPC `account/rateLimits/read` | 绿色「真实采集」 |
+| Antigravity 额度监控 | **真实采集**（官方 CLI）/ 手动输入 / 模拟数据 | 官方 `agy usage --json`（只读，使用 agy 自身登录态，需 agy ≥ 1.5.22）；或用户在设置中手动填写 / 显式启用模拟生成 | 绿色「真实采集」/ 蓝色「手动输入」/ 黄色「模拟数据」 |
+| 重置情报雷达 | **真实采集** | tokenusage.dev 公开 JSON API（`/api/resets`、`/api/antigravity-resets`） | 标明来源、可信度与原始帖子链接 |
+| 个性化额度规划 | 本地计算 | 上述额度 + 用户策略 | — |
+| 异常恢复检测 | 本地计算 | 历史额度快照对比 + 二次采样确认 | 记录在「历史重置记录」 |
+
+- Codex 采集只读、不发送推理请求、不消耗额度、不读取凭证文件、不兑换重置卡。
+- Antigravity 官方 CLI 采集只调用已登录 agy 的只读 `usage --json` 命令（不读取/刷新凭证文件、不调内部接口、不发推理请求、不消耗额度），并自动定位 PATH 中的 `agy` 或 `%LOCALAPPDATA%\magpie-agy-cli\agy.exe`（可用 `ANTIGRAVITY_CLI_PATH` 指定）；返回的每个模型组作为独立额度池。手动输入的数据只用于计算，不会伪装成真实采集；如重置时间已过会标记「数据已过期」。
+- 采集失败时保留上一次成功的数据并标记「数据已过期 / 采集失败」，不会把失败当成额度耗尽。
+
+## 页面
+
+- **总览**：Codex / Antigravity 额度卡片；短周期与周额度进度条（实际剩余填充 + 计划剩余标记 + 应急储备区）；重置倒计时；消耗速度状态（消耗偏慢 / 符合计划 / 消耗偏快 / 消耗过快）；今日剩余建议可用额度；预计重置时剩余；预计耗尽时间（至少 1 小时历史后）；官方重置公告提醒与临时加速开关；最新情报；数据采集状态。
+- **额度规划**：实际剩余曲线 vs 计划剩余曲线（SVG，自绘无图表依赖）、当前时间标记、前中后期策略、每日预算表、历史采样表、重置/异常事件。
+- **重置情报**：按平台 / 未读筛选；按日期分组的时间线（官方公告经第三方监测转述）；原始公告跳转；标记已读；本机识别的历史重置记录。
+- **设置**：数据采集开关与间隔；AGY 数据来源（手动 / 模拟 / 关闭）；各额度池消耗策略；情报源与间隔；通知开关；主题。
+
+## 规划算法
+
+每个平台、每个额度池、每个窗口独立计算，均基于接口返回的真实重置时间：
+
+- 周期进度 `p = (now − (resetsAt − windowMinutes×60)) / (windowMinutes×60)`。
+- 默认前置消耗策略（7 天）：前期 2 天 45%（第 1–2 天权重 25/20）、中期 3 天 38%（15/13/10）、后期 2 天 17%（9/8）。阶段内分段线性插值，非整数天同样适用；自定义阶段天数时按模板重采样并保持占比。
+- 支持「均匀消耗」模式、应急储备比例（默认 5%）、偏差预警阈值（默认 ±5pp）、临时加速消耗（仅用户手动启用，储备保留）。
+- **计划剩余 = 应急储备 + (100% − 应急储备) × 原始理想剩余比例**。
+- 状态判定：偏差 `实际剩余 − 计划剩余` 超过 +阈值 → 消耗偏慢；低于 −阈值 → 消耗偏快；若同时实际剩余 ≤ 储备，或按周期平均速度外推到重置时会跌破储备 → 消耗过快。
+- 今日建议可用 = `plan(now) − plan(当日结束)`（按周期内第 N 天）。
+
+## 异常检测
+
+对比同一池/窗口的前后采样，识别：正常重置、疑似提前重置、部分额度恢复（≥5pp）、重置时间变化、额度规则变化（窗口时长变化）、账户切换。恢复类异常（提前重置 / 部分恢复 / 重置时间变化）先进入待确认，约 15 秒后强制二次采样，一致才记为事件；不一致视为接口抖动丢弃。Codex 5 小时窗口的 `resetsAt` 会随读取时间自然顺延，若位移与经过时间一致（容差 120 秒）则视为滚动窗口正常现象，不记为重置时间变化。
+
+## 情报源与署名
+
+- Codex 公告：`https://tokenusage.dev/api/resets`；Antigravity 公告：`https://tokenusage.dev/api/antigravity-resets`。
+- 数据由 tokenusage.dev 监测官方账号公开帖记录，属于**官方公告的第三方监测转述**；`resetType` 为 `automatic` / `banked` / `both` / 未分类，接口不含公告正文与预计重置时间。
+- 复用条件：界面与文档保留署名链接，见总览底部、情报页底部与「数据署名」卡片。
+- 默认每 5 分钟检查一次（数据源自身每 5 分钟轮询，`s-maxage=15`），支持手动刷新。首次同步的历史消息全部标记已读且不通知；之后只有新消息才触发 Windows 系统通知。新情报去重基于 `tokenusage:{platform}:{postId}`。
+
+## 已知限制
+
+- AGY 真实采集依赖本机已登录的 agy CLI（≥ 1.5.22）；满额窗口可能不提供重置时间，此时该窗口不计算计划偏差。
+- 系统通知在未安装的绿色 exe 下可能受 Windows AUMID 限制，应用内未读角标与告警始终可用。
+- 预计耗尽时间在历史跨度不足 1 小时时显示「历史数据不足」。
+- 只保留最近 60 天采样；`nerfwatch` 等其他公开接口未接入。
+- 窗口关闭后隐藏到托盘继续后台调度；从托盘菜单「退出 QuotaRadar」才会真正结束进程。
+- 本项目为 Demo，不含安装器、自动更新、MCP Server、云同步。
+- 资源占用实测（Windows 11，空闲）：Rust 主进程约 30 MB；连同 WebView2 子进程合计工作集约 490–540 MB，私有内存约 250 MB。WebView2 是主要占用来源。
+
+## 技术调研
+
+见 [`docs/RESEARCH.md`](docs/RESEARCH.md)：参考项目核实、Codex App Server 协议实测、AGY 采集方案对比、情报数据源实测记录。
+
+## 目录结构
+
+```
+QuotaRadar/
+├─ src/                         Vue 3 + TS 前端
+│  ├─ views/                    Overview / Planner / Intel / Settings
+│  ├─ components/               ProgressBar / LineChart（自绘 SVG）
+│  ├─ api.ts / types.ts / format.ts
+├─ src-tauri/                   Rust 后端（Tauri 2）
+│  └─ src/
+│     ├─ providers/             codex.rs（真实采集）、agy.rs（手动/模拟）
+│     ├─ planner.rs             规划算法 + 单元测试
+│     ├─ events.rs              异常检测 + 二次采样确认
+│     ├─ intelligence/          tokenusage.rs 适配器
+│     ├─ storage.rs             SQLite
+│     ├─ scheduler.rs           后台调度 + 通知
+│     ├─ engine.rs              状态、采集周期、视图组装
+│     └─ commands.rs / lib.rs   Tauri 命令、托盘、窗口事件
+└─ docs/RESEARCH.md
+```
