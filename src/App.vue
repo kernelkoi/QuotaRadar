@@ -1,31 +1,36 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api } from './api';
-import type { Dashboard } from './types';
-import { fmtClock } from './format';
+import type { Dashboard, PoolView, WindowView } from './types';
+import { fmtClock, fmtDateTime, fmtRelative, platformLabel } from './format';
+import Icon from './components/Icon.vue';
 import OverviewView from './views/OverviewView.vue';
+import PoolDetailView from './views/PoolDetailView.vue';
 import PlannerView from './views/PlannerView.vue';
 import IntelView from './views/IntelView.vue';
 import SettingsView from './views/SettingsView.vue';
 
 type Tab = 'overview' | 'planner' | 'intel' | 'settings';
+interface DetailTarget {
+  poolId: string;
+  windowKind: string;
+}
 
 const tab = ref<Tab>('overview');
+const detail = ref<DetailTarget | null>(null);
+const plannerFocus = ref<{ poolId: string; windowKind: string } | null>(null);
+const sideCollapsed = ref(false);
 const dashboard = ref<Dashboard | null>(null);
 const now = ref(Math.floor(Date.now() / 1000));
 const refreshing = ref(false);
 const loadError = ref<string | null>(null);
+const contentEl = ref<HTMLElement | null>(null);
 let unlisten: (() => void) | null = null;
 let tickTimer: number | undefined;
 
 const titles: Record<Tab, string> = { overview: '总览', planner: '额度规划', intel: '重置情报', settings: '设置' };
-const subtitles: Record<Tab, string> = {
-  overview: 'Codex 与 Antigravity 额度监控 · 计划偏差 · 最新情报',
-  planner: '实际消耗曲线 vs 计划消耗曲线 · 每日预算 · 历史变化',
-  intel: '官方重置公告（第三方监测转述）与历史重置记录',
-  settings: '数据采集 · 消耗策略 · 情报源 · 通知',
-};
 
 let loadInFlight = false;
 let loadPending = false;
@@ -64,6 +69,23 @@ async function refresh() {
 
 function go(t: string) {
   tab.value = t as Tab;
+  detail.value = null;
+  if (t !== 'planner') plannerFocus.value = null;
+}
+
+function openDetail(target: DetailTarget) {
+  detail.value = target;
+  tab.value = 'overview';
+}
+
+function backOverview() {
+  detail.value = null;
+}
+
+function openPlanner(target: { poolId: string; windowKind: string }) {
+  plannerFocus.value = target;
+  detail.value = null;
+  tab.value = 'planner';
 }
 
 const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -82,6 +104,7 @@ function readThemePref(): ThemePref {
 const themePref = ref<ThemePref>(readThemePref());
 const isDark = ref(false);
 const themeName = computed(() => (themePref.value === 'system' ? '跟随系统' : themePref.value === 'light' ? '浅色' : '深色'));
+const themeIcon = computed(() => (themePref.value === 'system' ? 'system' : isDark.value ? 'moon' : 'sun'));
 function applyTheme() {
   const resolved = themePref.value === 'dark' || (themePref.value === 'system' && mq.matches) ? 'dark' : 'light';
   isDark.value = resolved === 'dark';
@@ -113,7 +136,7 @@ function toggleTheme() {
   api.setTheme(next).catch((e) => (loadError.value = String(e)));
 }
 
-// 仅总览页需要秒级倒计时；其他页面降频到 30 秒，避免整棵组件树每秒重渲染
+// 仅总览页（含额度详情）需要秒级倒计时；其他页面降频到 30 秒，避免整棵组件树每秒重渲染
 function startTick() {
   if (tickTimer) window.clearInterval(tickTimer);
   const ms = tab.value === 'overview' ? 1000 : 30000;
@@ -122,7 +145,28 @@ function startTick() {
     now.value = Math.floor(Date.now() / 1000);
   }, ms);
 }
-watch(tab, startTick);
+watch([tab, detail], () => {
+  startTick();
+  // 切换页面或进入/退出详情时回到顶部，避免沿用上一页的滚动位置
+  if (contentEl.value) contentEl.value.scrollTop = 0;
+});
+
+function windowHandle() {
+  try {
+    return getCurrentWindow();
+  } catch {
+    return null;
+  }
+}
+function minimizeWindow() {
+  windowHandle()?.minimize().catch(() => undefined);
+}
+function toggleMaximize() {
+  windowHandle()?.toggleMaximize().catch(() => undefined);
+}
+function closeWindow() {
+  windowHandle()?.close().catch(() => undefined);
+}
 
 onMounted(async () => {
   applyTheme();
@@ -139,8 +183,6 @@ onUnmounted(() => {
   mq.removeEventListener('change', applyTheme);
 });
 
-const title = computed(() => titles[tab.value]);
-const subtitle = computed(() => subtitles[tab.value]);
 const unread = computed(() => dashboard.value?.unread_count ?? 0);
 const providers = computed(() => dashboard.value?.runtime.providers ?? []);
 const lastCycle = computed(() => dashboard.value?.runtime.last_provider_cycle_at ?? null);
@@ -150,85 +192,174 @@ function provLabel(p: string) {
 function stateText(s: string) {
   return s === 'ok' ? '正常' : s === 'error' ? '采集失败' : s === 'disabled' ? '已关闭' : s === 'unconfigured' ? '未配置' : '等待采集';
 }
-function stateDot(s: string) {
-  return s === 'ok' ? 'ok' : s === 'error' ? 'bad' : s === 'disabled' ? '' : 'warn';
+
+const overallTone = computed(() => {
+  const d = dashboard.value;
+  if (!d) return '';
+  const rt = d.runtime;
+  if (rt.providers.some((p) => p.state === 'error') || rt.intel_error) return 'err';
+  if (rt.providers.some((p) => p.state !== 'ok' && p.state !== 'disabled')) return 'warn';
+  const intelOk = !d.settings.tokenusage_enabled || !!rt.intel_last_success_at;
+  if (rt.providers.some((p) => p.state === 'ok') && intelOk) return 'ok';
+  return 'warn';
+});
+const overallText = computed(() => {
+  if (!dashboard.value) return '正在加载…';
+  if (overallTone.value === 'err') return `部分采集异常 · ${fmtClock(lastCycle.value)}`;
+  if (overallTone.value === 'warn') return `等待采集 · ${fmtClock(lastCycle.value)}`;
+  return `数据正常 · ${fmtClock(lastCycle.value)}`;
+});
+const overallTitle = computed(() => {
+  const d = dashboard.value;
+  if (!d) return '';
+  const parts = d.runtime.providers.map((p) => `${provLabel(p.platform)} ${stateText(p.state)}`);
+  if (d.runtime.intel_error) parts.push('情报源异常');
+  else if (d.runtime.intel_last_success_at) parts.push('情报源正常');
+  else parts.push('情报源尚未检查');
+  return parts.join(' · ');
+});
+
+const detailPool = computed<PoolView | undefined>(() => {
+  const target = detail.value;
+  if (!target || !dashboard.value) return undefined;
+  return dashboard.value.pools.find((p) => p.snapshot.pool_id === target.poolId);
+});
+const detailWindow = computed<WindowView | undefined>(() => {
+  const target = detail.value;
+  if (!target || !detailPool.value) return undefined;
+  return detailPool.value.windows.find((w) => w.window.kind === target.windowKind);
+});
+const detailTitle = computed(() => {
+  if (detailPool.value && detailWindow.value) return `${detailPool.value.snapshot.pool_label} · ${detailWindow.value.window.label}`;
+  return '额度详情';
+});
+const pageTitle = computed(() => {
+  if (detail.value) return detailTitle.value;
+  return titles[tab.value];
+});
+function sourceShort(pool: PoolView): string {
+  return pool.snapshot.source === 'codex-app-server' || pool.snapshot.source === 'agy-cli' ? '真实采集' : pool.snapshot.source === 'manual' ? '手动输入' : '模拟数据';
+}
+function sourceTone(pool: PoolView): string {
+  if (pool.data_status === 'error_stale') return 'err';
+  if (pool.data_status === 'stale' || pool.data_status === 'stale_manual' || pool.data_status === 'mock') return 'warn';
+  if (pool.data_status === 'manual') return 'info';
+  return 'ok';
 }
 </script>
 
 <template>
-  <div class="app">
+  <div class="app" :class="{ 'side-collapsed': sideCollapsed }">
     <aside class="sidebar">
-      <div class="brand">
-        <svg class="brand-mark" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
-          <rect width="32" height="32" rx="8" fill="#c2603f" />
-          <circle cx="16" cy="16" r="10.5" fill="none" stroke="#fbf7f1" stroke-opacity="0.55" stroke-width="1.3" />
-          <circle cx="16" cy="16" r="6.2" fill="none" stroke="#fbf7f1" stroke-opacity="0.75" stroke-width="1.3" />
-          <path d="M16 16 L23.5 9.5 A10.5 10.5 0 0 0 16 5.5 Z" fill="#fbf7f1" fill-opacity="0.85" />
-          <circle cx="16" cy="16" r="1.8" fill="#fbf7f1" />
+      <div class="brand-row">
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4.5" /><path d="M12 12 18.2 5.8" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
         </svg>
         <span class="brand-name">QuotaRadar</span>
+        <button class="icon-btn brand-toggle" :title="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-label="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-expanded="!sideCollapsed" @click="sideCollapsed = !sideCollapsed">
+          <Icon name="sidebar" :size="18" />
+        </button>
       </div>
 
-      <nav class="nav">
-        <button class="nav-item" :class="{ active: tab === 'overview' }" title="总览" aria-label="总览" @click="tab = 'overview'">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="2" width="5" height="5" rx="1.2" /><rect x="9" y="2" width="5" height="5" rx="1.2" /><rect x="2" y="9" width="5" height="5" rx="1.2" /><rect x="9" y="9" width="5" height="5" rx="1.2" /></svg>
+      <nav class="nav" aria-label="主导航">
+        <button class="nav-item" :class="{ active: tab === 'overview' }" title="总览" aria-label="总览" @click="go('overview')">
+          <Icon name="overview" :size="18" />
           <span class="nav-label">总览</span>
         </button>
-        <button class="nav-item" :class="{ active: tab === 'planner' }" title="额度规划" aria-label="额度规划" @click="tab = 'planner'">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2 13 L2 3" /><path d="M2 13 L14 13" /><path d="M3.5 5.5 L6.5 8 L9 6 L13 10.5" /></svg>
+        <button class="nav-item" :class="{ active: tab === 'planner' }" title="额度规划" aria-label="额度规划" @click="go('planner')">
+          <Icon name="planner" :size="18" />
           <span class="nav-label">额度规划</span>
         </button>
-        <button class="nav-item" :class="{ active: tab === 'intel' }" title="重置情报" aria-label="重置情报" @click="tab = 'intel'">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="5.8" /><circle cx="8" cy="8" r="2.6" /><path d="M8 8 L11.6 4.4" /></svg>
+        <button class="nav-item" :class="{ active: tab === 'intel' }" title="重置情报" aria-label="重置情报" @click="go('intel')">
+          <Icon name="intel" :size="18" />
           <span class="nav-label">重置情报</span>
-          <span v-if="unread > 0" class="nav-badge">{{ unread > 99 ? '99+' : unread }}</span>
+          <span v-if="unread > 0" class="nav-count">{{ unread > 99 ? '99+' : unread }}</span>
         </button>
-        <button class="nav-item" :class="{ active: tab === 'settings' }" title="设置" aria-label="设置" @click="tab = 'settings'">
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2.5 4.5 H13.5" /><path d="M2.5 8 H13.5" /><path d="M2.5 11.5 H13.5" /><circle cx="5.5" cy="4.5" r="1.4" fill="var(--bg-side)" /><circle cx="10.5" cy="8" r="1.4" fill="var(--bg-side)" /><circle cx="6.5" cy="11.5" r="1.4" fill="var(--bg-side)" /></svg>
+        <button class="nav-item" :class="{ active: tab === 'settings' }" title="设置" aria-label="设置" @click="go('settings')">
+          <Icon name="settings" :size="18" />
           <span class="nav-label">设置</span>
         </button>
       </nav>
 
-      <div class="sidebar-foot">
-        <div v-for="p in providers" :key="p.platform" class="row">
-          <span class="dot" :class="stateDot(p.state)"></span>
-          <span>{{ provLabel(p.platform) }} 采集</span>
-          <span class="foot-state">{{ stateText(p.state) }}</span>
+      <div class="side-foot">
+        <div class="foot-line" :title="overallTitle">
+          <span class="dot" :class="overallTone"></span>
+          <span class="side-foot-text">{{ overallText }}</span>
         </div>
-        <div v-if="providers.length === 0" class="row"><span class="dot"></span>等待采集</div>
-        <div class="foot-sep"></div>
-        <div class="faint">v0.1.0 Demo · 本地运行</div>
       </div>
     </aside>
 
     <main class="main">
-      <header class="topbar">
-        <div>
-          <h1>{{ title }}</h1>
-          <div class="sub">{{ subtitle }}</div>
+      <div class="titlebar" data-tauri-drag-region @dblclick="toggleMaximize">
+        <button class="caption-btn" aria-label="最小化" title="最小化" @click.stop="minimizeWindow">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1 6h10" /></svg>
+        </button>
+        <button class="caption-btn" aria-label="最大化" title="最大化 / 还原" @click.stop="toggleMaximize">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><rect x="1.5" y="1.5" width="9" height="9" rx="1" /></svg>
+        </button>
+        <button class="caption-btn close" aria-label="关闭" title="关闭" @click.stop="closeWindow">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" /></svg>
+        </button>
+      </div>
+
+      <header class="page-head" :class="{ 'wide-head': !detail && tab === 'settings' }">
+        <div class="page-head-main">
+          <template v-if="detail">
+            <button class="back-link" @click="backOverview">
+              <Icon name="arrow-left" :size="13" :stroke="1.9" />
+              总览
+            </button>
+            <h1>{{ pageTitle }}</h1>
+            <div v-if="detailPool" class="page-sub">
+              <span v-if="detailPool.snapshot.plan_type">{{ detailPool.snapshot.plan_type }}</span>
+              <span class="tag" :class="sourceTone(detailPool)">{{ sourceShort(detailPool) }}</span>
+              <span v-if="detailPool.data_status !== 'live'" class="sub-state" :class="sourceTone(detailPool)">{{ detailPool.data_status_text }}</span>
+              <span>更新于 {{ fmtDateTime(detailPool.snapshot.captured_at) }}（{{ fmtRelative(detailPool.snapshot.captured_at, now) }}）</span>
+            </div>
+          </template>
+          <template v-else>
+            <h1>{{ pageTitle }}</h1>
+          </template>
         </div>
-        <div class="topbar-actions">
-          <span v-if="dashboard" class="small muted">上次采集 {{ fmtClock(lastCycle) }}</span>
-          <button class="btn btn-icon" :title="`当前主题：${themeName}（点击切换）`" :aria-label="`当前主题：${themeName}，点击切换`" @click="toggleTheme">
-            <svg v-if="themePref === 'system'" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5" /><path d="M8 2.5 A5.5 5.5 0 0 1 8 13.5 Z" fill="currentColor" stroke="none" /></svg>
-            <svg v-else-if="isDark" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3.1" /><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" /></svg>
-            <svg v-else width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13.4 9.9A5.8 5.8 0 0 1 6.1 2.6a5.8 5.8 0 1 0 7.3 7.3Z" /></svg>
+        <div class="head-actions">
+          <button class="icon-btn" :title="`当前主题：${themeName}（点击切换）`" :aria-label="`当前主题：${themeName}，点击切换`" @click="toggleTheme">
+            <Icon :name="themeIcon" :size="18" />
           </button>
-          <button class="btn btn-refresh" :disabled="refreshing" @click="refresh" title="立即采集额度并检查重置情报">
-            <svg :class="{ spin: refreshing }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M13.5 8 A5.5 5.5 0 1 1 11.9 4.1" /><path d="M12.2 1.8 L12.2 4.4 L9.6 4.4" /></svg>
-            {{ refreshing ? '采集中…' : '立即刷新' }}
+          <button class="icon-btn" :class="{ spinning: refreshing }" :disabled="refreshing" title="立即刷新" aria-label="立即刷新" @click="refresh">
+            <Icon name="refresh" :size="18" />
           </button>
         </div>
       </header>
 
-      <div class="content">
-        <div v-if="loadError" class="alert-banner" style="margin-bottom: 12px">
-          <div class="body"><div class="alert-title">界面加载失败</div><div class="alert-text">{{ loadError }}</div></div>
+      <div ref="contentEl" class="content">
+        <div v-if="loadError" class="notice error" style="margin-bottom: 12px">
+          <div class="body">
+            <div class="notice-title">界面加载失败</div>
+            <div class="notice-text">{{ loadError }}</div>
+          </div>
         </div>
-        <div v-if="!dashboard" class="empty">正在加载…</div>
+        <div v-if="!dashboard" class="empty-state">正在加载…</div>
         <template v-else>
-          <OverviewView v-if="tab === 'overview'" :dashboard="dashboard" :now="now" @refresh="refresh" @go="go" />
-          <PlannerView v-else-if="tab === 'planner'" :dashboard="dashboard" :now="now" />
+          <template v-if="detail">
+            <PoolDetailView
+              v-if="detailPool && detailWindow"
+              :pool="detailPool"
+              :wv="detailWindow"
+              :dashboard="dashboard"
+              :now="now"
+              @back="backOverview"
+              @refresh="refresh"
+              @go="go"
+              @planner="openPlanner"
+            />
+            <div v-else class="empty-state">
+              <h3>未找到该额度窗口</h3>
+              <p>数据可能已更新，请返回总览重新选择。</p>
+              <button class="btn primary" @click="backOverview">返回总览</button>
+            </div>
+          </template>
+          <OverviewView v-else-if="tab === 'overview'" :dashboard="dashboard" :now="now" @refresh="refresh" @go="go" @detail="openDetail" />
+          <PlannerView v-else-if="tab === 'planner'" :dashboard="dashboard" :now="now" :focus="plannerFocus" />
           <IntelView v-else-if="tab === 'intel'" :dashboard="dashboard" :now="now" @refresh="refresh" />
           <SettingsView v-else-if="tab === 'settings'" :dashboard="dashboard" :now="now" @refresh="refresh" />
         </template>

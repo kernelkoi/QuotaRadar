@@ -2,7 +2,8 @@
 import { computed, ref, watch } from 'vue';
 import type { Dashboard, IntelItem } from '../types';
 import { api } from '../api';
-import { fmtDateTime, fmtShortDateTime, fmtRelative, intelEventLabel, intelCredibilityLabel, platformLabel, eventKindLabel, pad } from '../format';
+import Icon from '../components/Icon.vue';
+import { fmtDateTime, fmtRelative, intelEventLabel, intelCredibilityLabel, platformLabel, eventKindLabel, pad } from '../format';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
 const emit = defineEmits<{ (e: 'refresh'): void }>();
@@ -41,7 +42,7 @@ const groups = computed(() => {
 
 const unreadShown = computed(() => items.value.filter((i) => !i.is_read).length);
 
-function typePill(t: string): string {
+function typeTone(t: string): string {
   if (t === 'official_reset') return 'ok';
   if (t === 'banked_reset_grant' || t === 'official_reset_and_bank') return 'accent';
   return 'info';
@@ -90,11 +91,14 @@ async function openLink(url: string) {
 </script>
 
 <template>
-  <div>
+  <div class="intel-view">
     <div class="note-box">
       <button class="note-head" :aria-expanded="noteOpen" @click="noteOpen = !noteOpen">
         <span><b>情报来源与可信度说明</b>：来自 tokenusage.dev 对官方公开帖的第三方监测转述，不等于官方已覆盖你的账户</span>
-        <span class="note-more">{{ noteOpen ? '收起 ▴' : '展开 ▾' }}</span>
+        <span class="note-more">
+          {{ noteOpen ? '收起' : '展开' }}
+          <Icon name="chevron-down" :size="13" :stroke="2" :class="{ flip: noteOpen }" />
+        </span>
       </button>
       <div v-if="noteOpen" class="note-body">
         本页情报来自社区监测站 <a href="#" @click.prevent="openLink('https://tokenusage.dev/developers')">tokenusage.dev</a> 对官方账号公开帖的记录，属于<b>官方公告的第三方监测转述</b>，有明确原始帖子链接。
@@ -104,8 +108,8 @@ async function openLink(url: string) {
       </div>
     </div>
 
-    <div class="card">
-      <div class="row wrap" style="margin-bottom: 12px">
+    <section class="section first">
+      <div class="filter-bar">
         <div class="seg">
           <button :class="{ on: filter === 'all' }" :aria-pressed="filter === 'all'" @click="filter = 'all'">全部平台</button>
           <button :class="{ on: filter === 'codex' }" :aria-pressed="filter === 'codex'" @click="filter = 'codex'">Codex</button>
@@ -115,20 +119,19 @@ async function openLink(url: string) {
           <button :class="{ on: !unreadOnly }" :aria-pressed="!unreadOnly" @click="unreadOnly = false">全部</button>
           <button :class="{ on: unreadOnly }" :aria-pressed="unreadOnly" @click="unreadOnly = true">仅未读</button>
         </div>
-        <span class="small muted">当前显示 {{ items.length }} 条<template v-if="unreadShown">，其中未读 {{ unreadShown }} 条</template></span>
+        <span class="meta-text">当前显示 {{ items.length }} 条<template v-if="unreadShown">，其中未读 {{ unreadShown }} 条</template></span>
         <div class="spacer"></div>
-        <button class="btn" :disabled="unreadShown === 0" @click="markAll">{{ filter === 'all' ? '全部标为已读' : `将 ${platformLabel(filter)} 标为已读` }}</button>
-        <button class="btn" @click="emit('refresh')">立即刷新</button>
+        <button class="btn sm" :disabled="unreadShown === 0" @click="markAll">{{ filter === 'all' ? '全部标为已读' : `将 ${platformLabel(filter)} 标为已读` }}</button>
+        <button class="btn sm" @click="emit('refresh')">立即刷新</button>
       </div>
-      <div class="card-head">
-        <div class="card-title">重置情报时间线</div>
-        <span class="small muted">{{ loading ? '加载中…' : '' }}</span>
+
+      <div class="section-head" style="margin-top: 18px">
+        <span class="section-title">重置情报时间线</span>
+        <span class="section-meta">{{ loading ? '加载中…' : '' }}</span>
       </div>
-      <div v-if="items.length === 0" class="muted small" style="padding: 12px 0">
-        暂无符合条件的情报。若刚启动，请点击「立即刷新」。
-      </div>
+      <div v-if="items.length === 0" class="empty-inline">暂无符合条件的情报。若刚启动，请点击「立即刷新」。</div>
       <template v-for="g in groups" :key="g.date">
-        <div class="small muted" style="padding: 10px 0 2px; font-weight: 500">{{ g.date }}</div>
+        <div class="date-group">{{ g.date }}</div>
         <div class="timeline">
           <div
             v-for="it in g.list"
@@ -143,9 +146,9 @@ async function openLink(url: string) {
             @keydown.space.prevent.self="openItem(it)"
           >
             <div class="tl-head">
-              <span v-if="!it.is_read" class="unread-dot" style="margin-top: 0"></span>
-              <span class="pill" :class="it.platform === 'codex' ? 'ok' : 'accent'">{{ platformLabel(it.platform) }}</span>
-              <span class="pill" :class="typePill(it.event_type)">{{ intelEventLabel(it.event_type) }}</span>
+              <span v-if="!it.is_read" class="unread-dot"></span>
+              <span class="tag" :class="it.platform === 'codex' ? 'ok' : 'accent'">{{ platformLabel(it.platform) }}</span>
+              <span class="tag" :class="typeTone(it.event_type)">{{ intelEventLabel(it.event_type) }}</span>
               <span class="tl-title">{{ it.title }}</span>
               <span class="tl-actions">
                 <a href="#" @click.stop.prevent="openItem(it)" @keydown.stop>打开原始公告 ↗</a>
@@ -162,33 +165,35 @@ async function openLink(url: string) {
           </div>
         </div>
       </template>
-    </div>
+    </section>
 
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">历史重置记录（本机采集识别）</div>
-        <span class="small muted">来自历史额度快照对比 · 异常恢复需二次采样确认</span>
+    <section class="section">
+      <div class="section-head">
+        <span class="section-title">历史重置记录（本机采集识别）</span>
+        <span class="section-meta">来自历史额度快照对比 · 异常恢复需二次采样确认</span>
       </div>
-      <div v-if="dashboard.events.length === 0" class="muted small">暂无记录。正常重置、疑似提前重置、部分额度恢复、重置时间变化、账户切换与额度规则变化会记录在这里。</div>
+      <div v-if="dashboard.events.length === 0" class="empty-inline">暂无记录。正常重置、疑似提前重置、部分额度恢复、重置时间变化、账户切换与额度规则变化会记录在这里。</div>
       <div v-else class="timeline">
-        <div v-for="e in dashboard.events" :key="e.id" class="timeline-item" style="cursor: default">
+        <div v-for="e in dashboard.events" :key="e.id" class="timeline-item static">
           <div class="tl-head">
-            <span class="pill" :class="e.platform === 'codex' ? 'ok' : 'accent'">{{ platformLabel(e.platform) }}</span>
-            <span class="pill" :class="e.kind === 'normal_reset' ? 'info' : e.kind === 'early_reset' ? 'warn' : 'bad'">{{ eventKindLabel(e.kind) }}</span>
+            <span class="tag" :class="e.platform === 'codex' ? 'ok' : 'accent'">{{ platformLabel(e.platform) }}</span>
+            <span class="tag" :class="e.kind === 'normal_reset' ? 'info' : e.kind === 'early_reset' ? 'warn' : 'bad'">{{ eventKindLabel(e.kind) }}</span>
             <span class="tl-title">{{ e.title }}</span>
-            <span class="small muted" style="margin-left: auto">{{ fmtDateTime(e.detected_at) }}</span>
+            <span class="tl-time">{{ fmtDateTime(e.detected_at) }}</span>
           </div>
           <div class="tl-summary">{{ e.detail }}</div>
         </div>
       </div>
-    </div>
+    </section>
 
-    <div class="card" style="font-size: 12px" v-if="dashboard.credits.length">
-      <div class="card-head"><div class="card-title">数据署名</div></div>
-      <div class="row wrap">
+    <section v-if="dashboard.credits.length" class="section">
+      <div class="section-head">
+        <span class="section-title">数据署名</span>
+      </div>
+      <div class="credits-links">
         <a v-for="c in dashboard.credits" :key="c.url" href="#" @click.prevent="openLink(c.url)">{{ c.label }} ↗</a>
       </div>
-      <div class="faint small" style="margin-top: 6px">数据复用条件：转载或展示 tokenusage.dev 数据时保留署名链接。</div>
-    </div>
+      <div class="note-text">数据复用条件：转载或展示 tokenusage.dev 数据时保留署名链接。</div>
+    </section>
   </div>
 </template>

@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QuotaRadar · 总览页视觉方案（少而精美 · 全池可见）</title>
+<style>
+  @font-face { font-family: 'VDSans'; src: url('fonts/VDSans-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }
+  @font-face { font-family: 'VDSans'; src: url('fonts/VDSans-Medium.ttf') format('truetype'); font-weight: 500; font-style: normal; font-display: swap; }
+  @font-face { font-family: 'VDSans'; src: url('fonts/VDSans-SemiBold.ttf') format('truetype'); font-weight: 600; font-style: normal; font-display: swap; }
+  @font-face { font-family: 'VDSerif'; src: url('fonts/VDSerif-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; font-display: swap; }
+  @font-face { font-family: 'VDSerif'; src: url('fonts/VDSerif-SemiBold.ttf') format('truetype'); font-weight: 600; font-style: normal; font-display: swap; }
+
+  :root {
+    --bg: #fcfcfb; --sidebar: #fafaf9; --surface: #ffffff;
+    --subtle: #f3f3f0; --chip: #f6f6f4;
+    --hover: rgba(30, 30, 29, .05); --selected: #efeeea;
+    --border: rgba(30, 30, 29, .11); --border-strong: rgba(30, 30, 29, .20);
+    --text: #131313; --text2: #383835; --text3: #7b7974; --text4: #a5a49a;
+    --brand: #d97757; --accent: #c6613f; --accent-soft: rgba(217, 119, 87, .13);
+    --ok: #3f7a2e; --warn: #9a6a12; --info: #256abf; --err: #c0392f;
+    --track: #e7e6e1;
+    color-scheme: light;
+  }
+  [data-theme='dark'] {
+    --bg: #191919; --sidebar: #1f1f1f; --surface: #1f1f1f;
+    --subtle: #242424; --chip: #1f1f1f;
+    --hover: rgba(255, 255, 255, .06); --selected: #404040;
+    --border: rgba(255, 255, 255, .10); --border-strong: rgba(255, 255, 255, .17);
+    --text: #f9f9f7; --text2: #c3c2b7; --text3: #97958d; --text4: #6d6b67;
+    --brand: #d97757; --accent: #c6613f; --accent-soft: rgba(217, 119, 87, .18);
+    --ok: #8cc26a; --warn: #dcaa4f; --info: #5598e7; --err: #eb6263;
+    --track: #2c2c2c;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: 'VDSans', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+    font-size: 13px; line-height: 1.5; color: var(--text); background: var(--bg);
+    -webkit-font-smoothing: antialiased; overflow: hidden;
+  }
+  button { font: inherit; color: inherit; border: 0; background: none; cursor: pointer; padding: 0; text-align: left; }
+  svg { display: block; flex-shrink: 0; }
+
+  .app { display: flex; height: 100vh; background: var(--bg); }
+
+  /* Sidebar — 260px, almost the same tone as the page */
+  .sidebar {
+    width: 260px; flex-shrink: 0; background: var(--sidebar);
+    border-right: 1px solid var(--border); display: flex; flex-direction: column;
+    padding: 0 0 14px 10px;
+  }
+  .brand-row { height: 36px; display: flex; align-items: center; gap: 8px; padding: 0 10px 0 6px; }
+  .brand-mark { color: var(--brand); }
+  .brand-name { font-family: 'VDSerif', 'Microsoft YaHei UI', serif; font-size: 17px; font-weight: 600; letter-spacing: .1px; }
+  .icon-btn {
+    width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
+    color: var(--text3); transition: background .14s ease, color .14s ease;
+  }
+  .icon-btn:hover { background: var(--hover); color: var(--text); }
+  .brand-row .icon-btn { margin-left: auto; }
+
+  .nav { display: flex; flex-direction: column; gap: 2px; padding: 10px 10px 0 0; }
+  .nav-item {
+    height: 36px; border-radius: 8px; display: flex; align-items: center; gap: 10px;
+    padding: 0 9px; color: var(--text2); font-size: 14px; text-align: left;
+    transition: background .14s ease, color .14s ease;
+  }
+  .nav-item:hover { background: var(--hover); color: var(--text); }
+  .nav-item.active { background: var(--selected); color: var(--text); }
+  .nav-count { margin-left: auto; font-size: 12px; color: var(--text3); font-variant-numeric: tabular-nums; }
+
+  .side-foot { margin-top: auto; padding: 0 10px 0 0; }
+  .foot-line { display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 9px; font-size: 12px; color: var(--text3); }
+  .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--text4); }
+  .dot.ok { background: var(--ok); }
+  .dot.info { background: var(--info); }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+
+  /* Main */
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+  .titlebar { height: 36px; flex-shrink: 0; display: flex; align-items: stretch; justify-content: flex-end; }
+  .caption-btn { width: 46px; height: 36px; display: inline-flex; align-items: center; justify-content: center; color: var(--text2); }
+  .caption-btn:hover { background: var(--hover); }
+  .caption-btn.close:hover { background: #c42b1c; color: #fff; }
+
+  .page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 40px 0; }
+  .page-head h1 { margin: 0; font-family: 'VDSerif', 'Microsoft YaHei UI', serif; font-size: 26px; font-weight: 600; line-height: 1.2; letter-spacing: .1px; }
+  .head-actions { display: flex; align-items: center; gap: 4px; }
+
+  .content { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 40px 44px; }
+  .column { width: 100%; max-width: 820px; margin: 0 auto; }
+
+  /* Pool sections — flat, hairline separated, no cards */
+  .pool { padding: 30px 0 34px; border-top: 1px solid var(--border); }
+  .pool:first-child { border-top: 0; padding-top: 20px; }
+  .pool-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .pool-name { font-size: 16px; font-weight: 600; letter-spacing: -.1px; }
+  .pool-meta { font-size: 12px; color: var(--text3); }
+
+  .windows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 48px; margin-top: 24px; }
+  .window { display: block; border-radius: 10px; margin: -8px -10px -10px; padding: 8px 10px 10px; transition: background .14s ease; }
+  .window:hover { background: var(--hover); }
+  .w-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .w-label { font-size: 13px; color: var(--text3); }
+  .w-arrow { color: var(--text4); transition: color .14s ease, transform .14s ease; }
+  .window:hover .w-arrow { color: var(--text); transform: translateX(2px); }
+
+  .w-num {
+    margin-top: 12px; font-size: 58px; font-weight: 600; line-height: .92; letter-spacing: -1.8px;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .w-num span { font-size: 22px; font-weight: 400; letter-spacing: 0; color: var(--text3); margin-left: 4px; }
+
+  .bar { position: relative; height: 6px; border-radius: 3px; background: var(--track); margin-top: 20px; }
+  .bar .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--brand); }
+  .bar .plan-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; border-radius: 1px; background: var(--text2); }
+  .bar .plan-mark::after { content: ''; position: absolute; left: -2px; top: -2px; width: 6px; height: 6px; border-radius: 50%; background: var(--text2); border: 1.5px solid var(--bg); }
+
+  .w-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 14px; font-size: 13px; color: var(--text2); }
+  .status { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; white-space: nowrap; }
+  .status.under { color: var(--info); }
+  .status.on-track { color: var(--ok); }
+  .status.fast { color: var(--warn); }
+  .status.over { color: var(--err); }
+  .status.muted { color: var(--text3); font-weight: 400; }
+  .w-meta b { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .vsep { width: 1px; height: 12px; background: var(--border-strong); flex-shrink: 0; }
+
+  @media (max-width: 1040px) {
+    .sidebar { width: 60px; padding-left: 0; align-items: center; }
+    .brand-name, .nav-item span:not(.nav-count), .side-foot, .brand-row .icon-btn { display: none; }
+    .brand-row { justify-content: center; padding: 0; }
+    .nav { padding: 10px 0 0; align-items: center; }
+    .nav-item { width: 40px; justify-content: center; padding: 0; position: relative; }
+    .nav-count { position: absolute; top: 2px; right: 2px; font-size: 10px; }
+    .page-head { padding-left: 28px; padding-right: 28px; }
+    .content { padding-left: 28px; padding-right: 28px; }
+    .windows { grid-template-columns: 1fr; row-gap: 28px; }
+    .w-num { font-size: 50px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand-row">
+      <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4.5" /><path d="M12 12 18.2 5.8" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+      </svg>
+      <span class="brand-name">QuotaRadar</span>
+      <button class="icon-btn" title="收起侧边栏" aria-label="收起侧边栏">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M9 4.5v15" /></svg>
+      </button>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item active">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" /></svg>
+        <span>总览</span>
+      </button>
+      <button class="nav-item">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5" /><path d="M4 19h16" /><path d="M7 14.5 10.5 10l3.2 2.6L18 6.5" /></svg>
+        <span>额度规划</span>
+      </button>
+      <button class="nav-item">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4" /><path d="M12 12 17 7" /></svg>
+        <span>重置情报</span>
+        <span class="nav-count">3</span>
+      </button>
+      <button class="nav-item">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z" /></svg>
+        <span>设置</span>
+      </button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="foot-line" title="Codex / Antigravity / 重置情报源均采集正常"><span class="dot ok"></span><span>数据正常 · 15:32</span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="titlebar">
+      <button class="caption-btn" aria-label="最小化"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1 6h10" /></svg></button>
+      <button class="caption-btn" aria-label="最大化"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><rect x="1.5" y="1.5" width="9" height="9" rx="1" /></svg></button>
+      <button class="caption-btn close" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" /></svg></button>
+    </div>
+
+    <header class="page-head">
+      <h1>总览</h1>
+      <div class="head-actions">
+        <button class="icon-btn" title="切换主题" aria-label="切换主题">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 0 1 9.8 3.5a8.5 8.5 0 1 0 10.7 10.7Z" /></svg>
+        </button>
+        <button class="icon-btn" title="立即刷新" aria-label="立即刷新">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.6-4.3L4 8" /><path d="M4 4v4h4" /><path d="M4 13a8 8 0 0 0 14.6 4.3L20 16" /><path d="M20 20v-4h-4" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <div class="column">
+        <!-- Pool 1 -->
+        <section class="pool">
+          <div class="pool-head">
+            <span class="pool-name">Codex</span>
+            <span class="pool-meta">Plus · 真实采集</span>
+          </div>
+          <div class="windows">
+            <button class="window" title="查看 5 小时额度详情">
+              <div class="w-head">
+                <span class="w-label">5 小时额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </div>
+              <div class="w-num">88<span>%</span></div>
+              <div class="bar" role="img" aria-label="剩余 88%，计划剩余 16.5%">
+                <div class="fill" style="width:88%"></div>
+                <div class="plan-mark" style="left:calc(16.5% - 1px)"></div>
+              </div>
+              <div class="w-meta">
+                <span class="status under"><i class="dot info"></i>偏慢</span>
+                <span>比计划多 <b>71.5 pp</b></span>
+                <span class="vsep"></span>
+                <span><b>1 小时 1 分钟</b>后重置</span>
+              </div>
+            </button>
+
+            <button class="window" title="查看周额度详情">
+              <div class="w-head">
+                <span class="w-label">周额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </div>
+              <div class="w-num">66<span>%</span></div>
+              <div class="bar" role="img" aria-label="剩余 66%，计划剩余 53.5%">
+                <div class="fill" style="width:66%"></div>
+                <div class="plan-mark" style="left:calc(53.5% - 1px)"></div>
+              </div>
+              <div class="w-meta">
+                <span class="status under"><i class="dot info"></i>偏慢</span>
+                <span>比计划多 <b>12.5 pp</b></span>
+                <span class="vsep"></span>
+                <span><b>4 天 17 小时</b>后重置</span>
+              </div>
+            </button>
+          </div>
+        </section>
+
+        <!-- Pool 2 -->
+        <section class="pool">
+          <div class="pool-head">
+            <span class="pool-name">Antigravity</span>
+            <span class="pool-meta">Claude and GPT models · 真实采集</span>
+          </div>
+          <div class="windows">
+            <button class="window" title="查看 5 小时额度详情">
+              <div class="w-head">
+                <span class="w-label">5 小时额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </div>
+              <div class="w-num">100<span>%</span></div>
+              <div class="bar" role="img" aria-label="剩余 100%">
+                <div class="fill" style="width:100%"></div>
+              </div>
+              <div class="w-meta">
+                <span class="status muted">缺少重置时间</span>
+              </div>
+            </button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+</div>
+<script>
+  const theme = new URLSearchParams(location.search).get('theme');
+  if (theme === 'dark') document.documentElement.dataset.theme = 'dark';
+</script>
+</body>
+</html>

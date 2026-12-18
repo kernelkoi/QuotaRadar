@@ -15,7 +15,11 @@ import {
   platformLabel,
 } from '../format';
 
-const props = defineProps<{ dashboard: Dashboard; now: number }>();
+const props = defineProps<{
+  dashboard: Dashboard;
+  now: number;
+  focus?: { poolId: string; windowKind: string } | null;
+}>();
 
 const ALL = '__all__';
 
@@ -33,8 +37,14 @@ function sourceShort(pool: PoolView): string {
   const s = pool.snapshot.source;
   return s === 'codex-app-server' || s === 'agy-cli' ? '真实采集' : s === 'manual' ? '手动输入' : '模拟数据';
 }
-function sourcePill(source: string): string {
+function sourceTone(source: string): string {
   return source === 'mock' ? 'warn' : source === 'manual' ? 'info' : 'ok';
+}
+function sourceDetail(v: PlannerView): string {
+  const head = v.source === 'mock' ? '模拟数据' : v.source === 'manual' ? '手动输入' : '真实采集';
+  const label = v.source_label || '';
+  if (!label.startsWith(head)) return label;
+  return label.slice(head.length).replace(/^\s*·\s*/, '');
 }
 function statusTone(s: string): string {
   return s === 'on_track' ? 'ok' : s === 'under' ? 'info' : s === 'fast' ? 'warn' : 'bad';
@@ -114,6 +124,19 @@ watch(
     if (poolId.value !== ALL && !pools.some((p) => p.snapshot.pool_id === poolId.value)) {
       poolId.value = ALL;
     }
+    ensureWindow();
+  },
+  { immediate: true }
+);
+
+// 从额度详情页进入时定位到指定额度池与窗口
+watch(
+  () => props.focus,
+  (f) => {
+    if (!f) return;
+    if (!props.dashboard.pools.some((p) => p.snapshot.pool_id === f.poolId)) return;
+    poolId.value = f.poolId;
+    windowKind.value = f.windowKind;
     ensureWindow();
   },
   { immediate: true }
@@ -240,7 +263,7 @@ function openPool(id: string) {
   ensureWindow();
 }
 
-const SERIES_COLORS = ['var(--accent)', 'var(--info)', 'var(--ok)', '#8a5bb8', 'var(--warn)', '#2f8f9d'];
+const SERIES_COLORS = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)', 'var(--chart-6)'];
 const SERIES_MARKERS: MultiSeries['marker'][] = ['circle', 'square', 'triangle'];
 
 function seriesColor(i: number): string {
@@ -312,55 +335,56 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
 
 <template>
   <div>
-    <div v-if="!poolOptions.length" class="card">
-      <div class="empty">
-        <h3>暂无可规划的数据</h3>
-        <p class="muted" style="margin: 0">请先在总览页完成一次采集，或在设置中填写 Antigravity 手动数据 / 启用模拟数据。</p>
-      </div>
+    <div v-if="!poolOptions.length" class="empty-state">
+      <h3>暂无可规划的数据</h3>
+      <p>请先在总览页完成一次采集，或在设置中填写 Antigravity 手动数据 / 启用模拟数据。</p>
     </div>
 
     <template v-else>
-      <div class="card" style="padding: 12px 16px; margin-bottom: 14px">
-        <div class="row wrap">
-          <span class="small muted">额度池</span>
-          <select class="select" :value="poolId" @change="selectPool" style="min-width: 210px">
-            <option :value="ALL">全部额度池（{{ poolOptions.length }}）</option>
-            <option v-for="o in poolOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
-          </select>
-          <div class="seg" v-if="windowOptions.length">
-            <button v-for="w in windowOptions" :key="w.kind" :class="{ on: windowKind === w.kind }" :aria-pressed="windowKind === w.kind" @click="windowKind = w.kind">{{ w.label }}</button>
-          </div>
-          <div class="spacer"></div>
-          <template v-if="poolId !== ALL && view">
-            <span class="pill" :class="sourcePill(view.source)">{{ view.source === 'mock' ? '模拟数据' : view.source === 'manual' ? '手动输入' : '真实采集' }}</span>
-            <span class="small muted">{{ view.source_label }}</span>
-          </template>
-          <span v-else-if="poolId === ALL && allViews.length" class="small muted">共 {{ allViews.length }} 个额度池 · 点击摘要行查看该池详情</span>
+      <div class="filter-bar">
+        <span class="filter-label">额度池</span>
+        <select class="select" :value="poolId" aria-label="选择额度池" @change="selectPool">
+          <option :value="ALL">全部额度池（{{ poolOptions.length }}）</option>
+          <option v-for="o in poolOptions" :key="o.id" :value="o.id">{{ o.label }}</option>
+        </select>
+        <div class="seg" v-if="windowOptions.length">
+          <button v-for="w in windowOptions" :key="w.kind" :class="{ on: windowKind === w.kind }" :aria-pressed="windowKind === w.kind" @click="windowKind = w.kind">{{ w.label }}</button>
+        </div>
+        <div class="spacer"></div>
+        <template v-if="poolId !== ALL && view">
+          <span class="source-text" :class="sourceTone(view.source)">{{ view.source === 'mock' ? '模拟数据' : view.source === 'manual' ? '手动输入' : '真实采集' }}</span>
+          <span v-if="sourceDetail(view)" class="meta-text">{{ sourceDetail(view) }}</span>
+        </template>
+        <span v-else-if="poolId === ALL && allViews.length" class="meta-text">共 {{ allViews.length }} 个额度池 · 点击摘要行查看该池详情</span>
+      </div>
+
+      <div v-if="error" class="notice error">
+        <div class="body">
+          <div class="notice-title">加载失败</div>
+          <div class="notice-text">{{ error }}</div>
         </div>
       </div>
 
-      <div v-if="error" class="card"><div class="empty">{{ error }}</div></div>
-
       <!-- 全部额度池（默认）：大图叠加所有池曲线 + 摘要表 -->
       <template v-if="poolId === ALL">
-        <div v-if="loading && allViews.length === 0" class="card"><div class="empty">正在加载…</div></div>
-        <div v-else-if="allViews.length === 0" class="card"><div class="empty"><h3>暂无可规划的数据</h3></div></div>
+        <div v-if="loading && allViews.length === 0" class="empty-state">正在加载…</div>
+        <div v-else-if="allViews.length === 0" class="empty-state"><h3>暂无可规划的数据</h3></div>
         <template v-else>
-          <div class="card" style="margin-top: 0">
-            <div class="card-head">
-              <div class="card-title">实际剩余 vs 计划剩余 · 全部额度池</div>
-              <span class="small muted">{{ windowKindLabel }} · 采样 {{ totalSamples }} 点</span>
+          <section class="section first">
+            <div class="section-head">
+              <span class="section-title">实际剩余 vs 计划剩余 · 全部额度池</span>
+              <span class="section-meta">{{ windowKindLabel }} · 采样 {{ totalSamples }} 点</span>
             </div>
             <MultiLineChart :series="allSeries" :now="now" />
-          </div>
+          </section>
 
-          <div class="card" style="margin-top: 14px">
-            <div class="card-head">
-              <div class="card-title">各额度池摘要</div>
-              <span class="small muted">点击任一行查看该池策略、每日预算与历史</span>
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">各额度池摘要</span>
+              <span class="section-meta">点击任一行查看该池策略、每日预算与历史</span>
             </div>
             <div class="table-scroll">
-              <table class="history-table pool-summary-table">
+              <table class="data-table pool-summary-table">
                 <thead>
                   <tr>
                     <th>额度池</th>
@@ -383,7 +407,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                     <td>
                       <span class="series-dot" :style="{ background: colorForPool(e.pool.snapshot.pool_id) }"></span>
                       <span class="series-name">{{ e.pool.snapshot.pool_label }}</span>
-                      <span v-if="e.view" class="small muted"> · {{ e.view.window.label }}</span>
+                      <span v-if="e.view" class="muted"> · {{ e.view.window.label }}</span>
                     </td>
                     <template v-if="e.view">
                       <td><b>{{ pctOf(e.view) }}</b></td>
@@ -392,7 +416,9 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                       <td>{{ progressOf(e.view) }}</td>
                       <td>{{ budgetOf(e.view) }}</td>
                       <td>
-                        <span class="pill" :class="statusToneOf(e.view)" :title="statusHintOf(e.view)">{{ statusLabelOf(e.view) }}</span>
+                        <span class="status" :class="statusToneOf(e.view)" :title="statusHintOf(e.view)">
+                          <i class="dot"></i>{{ statusLabelOf(e.view) }}
+                        </span>
                       </td>
                       <td class="hide-md muted">{{ resetsOf(e.view) }}</td>
                     </template>
@@ -401,7 +427,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                 </tbody>
               </table>
             </div>
-          </div>
+          </section>
         </template>
       </template>
 
@@ -436,16 +462,18 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             <div class="s">重置 {{ fmtShortDateTime(view.window.resets_at) }}</div>
           </div>
         </div>
-        <div v-if="view.eval" class="small muted" style="margin: 8px 2px 0">
-          <span class="pill" :class="view.eval.status === 'on_track' ? 'ok' : view.eval.status === 'under' ? 'info' : view.eval.status === 'fast' ? 'warn' : 'bad'">{{ statusLabel(view.eval.status) }}</span>
-          <span style="margin-left: 6px">{{ statusHint(view.eval.status) }}；周期进度按实际重置时间换算，而非星期或自然日。</span>
+        <div v-if="view.eval" class="hint-line">
+          <span class="status" :class="statusTone(view.eval.status)">
+            <i class="dot"></i>{{ statusLabel(view.eval.status) }}
+          </span>
+          <span>{{ statusHint(view.eval.status) }}；周期进度按实际重置时间换算，而非星期或自然日。</span>
         </div>
 
         <!-- 曲线 -->
-        <div class="card" style="margin-top: 14px">
-          <div class="card-head">
-            <div class="card-title">实际额度消耗曲线 vs 计划额度消耗曲线</div>
-            <span class="small muted">当前周期：{{ view.window.label }} · 采样 {{ view.samples.length }} 点</span>
+        <section class="section">
+          <div class="section-head">
+            <span class="section-title">实际额度消耗曲线 vs 计划额度消耗曲线</span>
+            <span class="section-meta">当前周期：{{ view.window.label }} · 采样 {{ view.samples.length }} 点</span>
           </div>
           <LineChart
             :curve="view.curve"
@@ -455,45 +483,45 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             :resets-at="view.window.resets_at"
             :reserve="view.plan.reserve_percent"
           />
-        </div>
+        </section>
 
-        <div class="grid-2" style="margin-top: 14px">
+        <div class="grid-2">
           <!-- 策略 -->
-          <div class="card" style="margin-top: 0">
-            <div class="card-head">
-              <div class="card-title">前中后期分配策略</div>
-              <span class="pill accent">{{ modeLabel }}</span>
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">前中后期分配策略</span>
+              <span class="section-meta">{{ modeLabel }}</span>
             </div>
             <template v-if="view.plan.mode === 'front_loaded'">
               <div class="phase-list">
                 <div v-for="p in view.plan.phases" :key="p.key" class="phase-row">
-                  <span>{{ p.label }}</span>
+                  <span class="phase-label">{{ p.label }}</span>
                   <div class="phase-bar"><div :style="{ width: Math.min(100, p.share_percent) + '%' }"></div></div>
-                  <span class="mono">占 {{ p.share_percent.toFixed(0) }}% · {{ p.days }} 天</span>
+                  <span class="phase-meta">占 {{ p.share_percent.toFixed(0) }}% · {{ p.days }} 天</span>
                 </div>
               </div>
             </template>
-            <div v-else class="small muted">均匀消耗模式：整个周期按时间线性消耗，忽略前中后期比例。</div>
-            <div class="small muted" style="margin-top: 10px; line-height: 1.7">
+            <div v-else class="note-text">均匀消耗模式：整个周期按时间线性消耗，忽略前中后期比例。</div>
+            <div class="note-text" style="margin-top: 10px; line-height: 1.7">
               总周期 {{ view.eval ? view.eval.total_days.toFixed(2) : '—' }} 天 · 应急储备 <b>{{ view.plan.reserve_percent }}%</b> · 偏差预警阈值 <b>±{{ view.plan.deviation_threshold_percent }} pp</b>
-              <template v-if="view.plan.temp_boost"> · <span class="pill accent">临时加速消耗已启用</span></template>
+              <template v-if="view.plan.temp_boost"> · <span class="boost">临时加速消耗已启用</span></template>
               <br />
               计划剩余 = 应急储备 + (100% − 应急储备) × 原始理想剩余比例；应急储备与预警阈值分开判定。
               <template v-if="shareSum !== 100">当前占比合计 {{ shareSum.toFixed(1) }}%，保存时会自动归一化。</template>
             </div>
-            <div class="small" style="margin-top: 8px">
-              <span class="muted">在「设置 → 额度分配策略」中可修改该额度池的阶段天数、比例、储备、阈值与模式。</span>
+            <div class="note-text" style="margin-top: 8px">
+              在「设置 → 额度分配策略」中可修改该额度池的阶段天数、比例、储备、阈值与模式。
             </div>
-          </div>
+          </section>
 
           <!-- 每日预算 -->
-          <div class="card" style="margin-top: 0">
-            <div class="card-head">
-              <div class="card-title">每日额度预算</div>
-              <span class="small muted">按周期内第 N 天（非自然日）</span>
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">每日额度预算</span>
+              <span class="section-meta">按周期内第 N 天（非自然日）</span>
             </div>
             <div class="table-scroll">
-              <table class="day-table">
+              <table class="data-table day-table">
                 <thead>
                   <tr><th>周期日</th><th>时间范围</th><th style="width: 44%">预算占比</th></tr>
                 </thead>
@@ -511,18 +539,18 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                 </tbody>
               </table>
             </div>
-          </div>
+          </section>
         </div>
 
         <!-- 历史记录 -->
-        <div class="card" style="margin-top: 14px">
-          <div class="card-head">
-            <div class="card-title">历史额度变化记录</div>
-            <span class="small muted">保留最近 60 天采样 · 最多显示最近 16 条</span>
+        <section class="section">
+          <div class="section-head">
+            <span class="section-title">历史额度变化记录</span>
+            <span class="section-meta">保留最近 60 天采样 · 最多显示最近 16 条</span>
           </div>
-          <div v-if="historySamples.length === 0" class="small muted">当前窗口内暂无采样记录。</div>
+          <div v-if="historySamples.length === 0" class="note-text">当前窗口内暂无采样记录。</div>
           <div v-else class="table-scroll">
-            <table class="history-table">
+            <table class="data-table">
               <thead>
                 <tr><th>采集时间</th><th>剩余</th><th>已用</th><th>窗口重置时间</th><th>来源</th></tr>
               </thead>
@@ -537,26 +565,26 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
               </tbody>
             </table>
           </div>
-          <div v-if="historySamples.length > 8" class="row" style="margin-top: 8px; justify-content: center">
-            <button class="btn btn-ghost btn-sm" :aria-expanded="showAllHistory" @click="showAllHistory = !showAllHistory">
+          <div v-if="historySamples.length > 8" class="table-more">
+            <button class="btn ghost sm" :aria-expanded="showAllHistory" @click="showAllHistory = !showAllHistory">
               {{ showAllHistory ? '收起' : `展开全部 ${historySamples.length} 条` }}
             </button>
           </div>
 
-          <div style="margin-top: 14px">
-            <div class="card-title" style="margin-bottom: 6px; font-size: 13px">重置 / 异常事件</div>
-            <div v-if="view.events.length === 0" class="small muted">尚未检测到重置或异常恢复事件（异常恢复需要二次采样确认）。</div>
-            <div v-for="e in view.events" :key="e.id" class="status-item">
+          <div class="subsection">
+            <div class="sub-title">重置 / 异常事件</div>
+            <div v-if="view.events.length === 0" class="note-text">尚未检测到重置或异常恢复事件（异常恢复需要二次采样确认）。</div>
+            <div v-for="e in view.events" :key="e.id" class="event-item">
               <span class="dot" :class="e.kind === 'normal_reset' ? 'ok' : e.kind === 'early_reset' ? 'warn' : 'bad'"></span>
               <div>
-                <div class="status-name">{{ e.title }} <span class="pill" style="height: 18px; margin-left: 4px">{{ eventKindLabel(e.kind) }}</span></div>
-                <div class="status-detail">{{ fmtDateTime(e.detected_at) }} · {{ platformLabel(e.platform) }} · {{ e.detail }}</div>
+                <div class="event-title">{{ e.title }} <span class="tag">{{ eventKindLabel(e.kind) }}</span></div>
+                <div class="event-detail">{{ fmtDateTime(e.detected_at) }} · {{ platformLabel(e.platform) }} · {{ e.detail }}</div>
               </div>
             </div>
           </div>
-        </div>
+        </section>
       </template>
-      <div v-else-if="loading" class="card"><div class="empty">正在加载…</div></div>
+      <div v-else-if="loading" class="empty-state">正在加载…</div>
     </template>
   </div>
 </template>
