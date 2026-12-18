@@ -6,6 +6,9 @@ pub const TEMPLATE_EARLY: [f64; 2] = [25.0, 20.0];
 pub const TEMPLATE_MIDDLE: [f64; 3] = [15.0, 13.0, 10.0];
 pub const TEMPLATE_LATE: [f64; 2] = [9.0, 8.0];
 
+/// 周期进度低于该比例时不做平均速度外推，避免周期刚开始就误判“消耗过快”。
+const MIN_PROJECTION_PROGRESS: f64 = 0.10;
+
 pub fn default_plan() -> PlanConfig {
     PlanConfig {
         mode: "front_loaded".into(),
@@ -61,14 +64,14 @@ fn loop_part(template: &[f64], idx: usize, local: f64) -> f64 {
     template[idx] * local.clamp(0.0, 1.0)
 }
 
-fn effective_phases(cfg: &PlanConfig) -> Vec<Phase> {
-    let valid = cfg.phases.len() >= 1
+fn effective_phases(cfg: &PlanConfig) -> std::borrow::Cow<'_, [Phase]> {
+    let valid = !cfg.phases.is_empty()
         && cfg.phases.iter().all(|p| p.days > 0.0 && p.share_percent >= 0.0)
         && cfg.phases.iter().map(|p| p.share_percent).sum::<f64>() > 0.0;
     if valid {
-        cfg.phases.clone()
+        std::borrow::Cow::Borrowed(&cfg.phases)
     } else {
-        default_plan().phases
+        std::borrow::Cow::Owned(default_plan().phases)
     }
 }
 
@@ -88,8 +91,9 @@ pub fn used_fraction(cfg: &PlanConfig, progress: f64) -> f64 {
     let pos_days = p * total;
     let mut acc_days = 0.0;
     let mut acc_share = 0.0;
-    for ph in &phases {
-        if pos_days <= acc_days + ph.days || std::ptr::eq(ph, phases.last().unwrap()) {
+    let last_idx = phases.len() - 1;
+    for (i, ph) in phases.iter().enumerate() {
+        if pos_days <= acc_days + ph.days || i == last_idx {
             let local = ((pos_days - acc_days) / ph.days).clamp(0.0, 1.0);
             let s = match template_for(&ph.key) {
                 Some(t) => shape(t, local),
@@ -167,7 +171,7 @@ pub fn eval_plan(
     let deviation = actual_remaining - plan_remaining;
     let reserve = cfg.reserve_percent.clamp(0.0, 50.0);
     let threshold = cfg.deviation_threshold_percent.max(0.0);
-    let projected_reset_remaining = if progress >= 0.02 {
+    let projected_reset_remaining = if progress >= MIN_PROJECTION_PROGRESS {
         (100.0 - actual_used / progress).clamp(0.0, 100.0)
     } else {
         100.0
@@ -255,6 +259,9 @@ pub struct Pace {
     /// 近期消耗速度 / 维持到重置所需速度（>1 表示比所需更快）
     pub speed_ratio: Option<f64>,
     pub eta_exhaust_at: Option<i64>,
+    /// 按近期消耗速度外推到重置时的剩余额度（百分点）；无足够历史或无重置时间时为 None
+    pub projected_reset_remaining: Option<f64>,
+    /// 预计重置时剩余低于应急储备（或已耗尽）时为 true
     pub exhausted_before_reset: Option<bool>,
 }
 
@@ -278,6 +285,7 @@ pub fn compute_pace(
         required_per_hour: None,
         speed_ratio: None,
         eta_exhaust_at: None,
+        projected_reset_remaining: None,
         exhausted_before_reset: None,
     };
     if pts.len() < 2 {
@@ -330,7 +338,9 @@ pub fn compute_pace(
     } else {
         None
     };
-    let exhausted_before_reset = resets_at.and_then(|r| eta.map(|e| e < r));
+    // 按近期斜率外推到重置时的剩余，并与应急储备比较；与「预计重置时还剩」展示口径一致
+    let projected_reset_remaining = remaining_hours.map(|h| (actual_remaining - slope * h).clamp(0.0, 100.0));
+    let exhausted_before_reset = projected_reset_remaining.map(|p| p < reserve_percent);
     Pace {
         sufficient_history: true,
         sample_count: recent.len(),
@@ -340,7 +350,17 @@ pub fn compute_pace(
         required_per_hour: required,
         speed_ratio: speed_ratio.filter(|x| x.is_finite()),
         eta_exhaust_at: eta,
+        projected_reset_remaining,
         exhausted_before_reset,
+    }
+}
+
+/// 计算当前窗口内采样查询的起始时间（容忍少量时钟误差）。
+/// 缺少重置时间或窗口时长时退回 `fallback_since`，避免把上一周期的采样算进近期速度。
+pub fn window_sample_since(fallback_since: i64, resets_at: Option<i64>, window_minutes: Option<i64>) -> i64 {
+    match (resets_at, window_minutes) {
+        (Some(r), Some(m)) if m > 0 => fallback_since.max(r - m * 60 - 120),
+        _ => fallback_since,
     }
 }
 
@@ -463,6 +483,20 @@ mod tests {
     }
 
     #[test]
+    fn early_progress_does_not_trigger_over_by_projection() {
+        let cfg = default_plan();
+        let wmin = 10080i64;
+        let resets = 2_000_000_000i64;
+        let start = resets - wmin * 60;
+        // progress = 5%，剩余 85%：偏差已低于 -5，但周期进度不足 10%，不做平均速度外推
+        let now = start + (wmin * 60) / 20;
+        let e = eval_plan(&cfg, wmin, resets, 85.0, now).unwrap();
+        assert!(e.deviation < -5.0);
+        approx(e.projected_reset_remaining, 100.0);
+        assert_eq!(e.status, PlanStatus::Fast);
+    }
+
+    #[test]
     fn window_reset_and_expired() {
         let cfg = default_plan();
         let wmin = 300i64; // 5 小时短周期
@@ -536,10 +570,26 @@ mod tests {
         approx(p.burn_per_day.unwrap(), 48.0);
         // eta = now + 84/2 h = now + 42h < reset(100h)
         approx(p.eta_exhaust_at.unwrap() as f64, (now + 42 * 3600) as f64);
+        // 外推到重置时剩余 = 84 - 2*100 → 0 < 储备 5 → 会击穿储备
+        approx(p.projected_reset_remaining.unwrap(), 0.0);
         assert_eq!(p.exhausted_before_reset, Some(true));
         // required = (84-5)/100 = 0.79 pp/h → ratio = 2/0.79
         approx(p.required_per_hour.unwrap(), 0.79);
         approx(p.speed_ratio.unwrap(), 2.0 / 0.79);
+    }
+
+    #[test]
+    fn window_sample_since_clamps_to_window_start() {
+        let now = 1_000_000i64;
+        let fallback = now - 24 * 3600;
+        let resets = now + 3 * 3600;
+        // 5 小时窗口：起点为 resets - 300 分钟，并保留 120 秒时钟容差
+        assert_eq!(window_sample_since(fallback, Some(resets), Some(300)), resets - 300 * 60 - 120);
+        // 周窗口起点早于 24 小时回看 → 仍使用 fallback
+        assert_eq!(window_sample_since(fallback, Some(now + 86400), Some(10080)), fallback);
+        // 缺少窗口信息时不收窄
+        assert_eq!(window_sample_since(fallback, None, Some(300)), fallback);
+        assert_eq!(window_sample_since(fallback, Some(resets), None), fallback);
     }
 
     #[test]
@@ -554,5 +604,24 @@ mod tests {
         assert!(p.sufficient_history);
         approx(p.burn_per_hour.unwrap(), 0.0);
         assert!(p.eta_exhaust_at.is_none());
+        // 零消耗：外推剩余不变（80%），不会跌破储备
+        approx(p.projected_reset_remaining.unwrap(), 80.0);
+        assert_eq!(p.exhausted_before_reset, Some(false));
+    }
+
+    #[test]
+    fn pace_flags_reserve_breach_even_when_eta_is_after_reset() {
+        let now = 1_000_000i64;
+        // 剩余 20%，储备 5%；3 小时消耗 0.48pp（0.16pp/h），距重置 100h → 重置时剩余 4% < 5%
+        let s = vec![
+            SamplePoint { captured_at: now - 3 * 3600, used_percent: 79.52 },
+            SamplePoint { captured_at: now, used_percent: 80.0 },
+        ];
+        let p = compute_pace(&s, 20.0, Some(now + 100 * 3600), 5.0, now);
+        assert!(p.sufficient_history);
+        approx(p.projected_reset_remaining.unwrap(), 4.0);
+        assert_eq!(p.exhausted_before_reset, Some(true));
+        // 名义耗尽时间晚于重置，但已预警会击穿储备
+        assert!(p.eta_exhaust_at.unwrap() > now + 100 * 3600);
     }
 }

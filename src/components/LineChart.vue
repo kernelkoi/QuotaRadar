@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { CurvePoint, PlannerSample } from '../types';
-import { fmtShortDateTime, fmtDateTime } from '../format';
+import { fmtShortDateTime, fmtDateTime, fmtPct } from '../format';
+import { useChartWidth } from './chartWidth';
 
 const props = defineProps<{
   curve: CurvePoint[];
@@ -12,10 +13,10 @@ const props = defineProps<{
   reserve: number;
 }>();
 
-const W = 720;
 const H = 250;
 const PAD = { l: 38, r: 16, t: 14, b: 26 };
-const plotW = W - PAD.l - PAD.r;
+const { wrap, width: W } = useChartWidth(720);
+const plotW = computed(() => Math.max(120, W.value - PAD.l - PAD.r));
 const plotH = H - PAD.t - PAD.b;
 
 const hasWindow = computed(() => props.windowStart !== null && props.resetsAt !== null && props.resetsAt > props.windowStart);
@@ -24,7 +25,7 @@ const t1 = computed(() => props.resetsAt ?? 1);
 
 function x(ts: number): number {
   const span = t1.value - t0.value || 1;
-  return PAD.l + Math.max(0, Math.min(1, (ts - t0.value) / span)) * plotW;
+  return PAD.l + Math.max(0, Math.min(1, (ts - t0.value) / span)) * plotW.value;
 }
 function y(v: number): number {
   return PAD.t + (1 - Math.max(0, Math.min(100, v)) / 100) * plotH;
@@ -66,13 +67,13 @@ const nowInWindow = computed(() => hasWindow.value && props.now >= t0.value && p
 const xTicks = computed(() => {
   if (!hasWindow.value) return [];
   const n = 4;
-  const out: { px: number; label: string }[] = [];
+  const out: { px: number; label: string; anchor: 'start' | 'middle' | 'end' }[] = [];
   for (let i = 0; i <= n; i++) {
     const ts = t0.value + ((t1.value - t0.value) * i) / n;
-    let anchor = 'middle';
+    let anchor: 'start' | 'middle' | 'end' = 'middle';
     if (i === 0) anchor = 'start';
     if (i === n) anchor = 'end';
-    out.push({ px: PAD.l + (plotW * i) / n, label: fmtShortDateTime(ts), anchor } as any);
+    out.push({ px: PAD.l + (plotW.value * i) / n, label: fmtShortDateTime(ts), anchor });
   }
   return out;
 });
@@ -81,7 +82,7 @@ const yTicks = [0, 25, 50, 75, 100];
 </script>
 
 <template>
-  <div class="chart-wrap">
+  <div ref="wrap" class="chart-wrap">
     <svg :viewBox="`0 0 ${W} ${H}`" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="实际额度消耗曲线与计划消耗曲线">
       <defs>
         <linearGradient id="actualFill" x1="0" y1="0" x2="0" y2="1">
@@ -101,7 +102,7 @@ const yTicks = [0, 25, 50, 75, 100];
         <text v-if="reserve > 0" :x="PAD.l + 6" :y="y(0) - 4" font-size="10" fill="var(--muted)">应急储备 {{ reserve }}%</text>
 
         <!-- x 轴刻度 -->
-        <text v-for="(t, i) in xTicks" :key="i" :x="t.px" :y="H - 8" :text-anchor="(t as any).anchor" font-size="10.5" fill="var(--muted)">{{ t.label }}</text>
+        <text v-for="(t, i) in xTicks" :key="i" :x="t.px" :y="H - 8" :text-anchor="t.anchor" font-size="10.5" fill="var(--muted)">{{ t.label }}</text>
 
         <!-- 计划剩余曲线 -->
         <path v-if="planPath" :d="planPath" fill="none" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="5 4" opacity="0.85" />
@@ -109,7 +110,9 @@ const yTicks = [0, 25, 50, 75, 100];
         <!-- 实际剩余面积与曲线 -->
         <path v-if="actualArea" :d="actualArea" fill="url(#actualFill)" />
         <path v-if="actualPath" :d="actualPath" fill="none" stroke="var(--text)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
-        <circle v-for="(s, i) in visibleSamples" :key="i" :cx="x(s.captured_at)" :cy="y(s.remaining_percent)" r="2.6" fill="var(--text)" />
+        <circle v-for="(s, i) in visibleSamples" :key="i" :cx="x(s.captured_at)" :cy="y(s.remaining_percent)" r="2.6" fill="var(--text)">
+          <title>{{ fmtDateTime(s.captured_at) }} · 剩余 {{ fmtPct(s.remaining_percent, 1) }}</title>
+        </circle>
 
         <!-- 当前时间标记 -->
         <template v-if="nowX !== null && nowInWindow">

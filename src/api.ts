@@ -8,9 +8,9 @@ export const api = {
     invoke<PlannerView>('get_planner', { platform, poolId, windowKind }),
   intel: (platform: string | null, unreadOnly: boolean) =>
     invoke<IntelItem[]>('get_intel', { platform, unreadOnly }),
-  markRead: (uid: string | null) => invoke<void>('mark_intel_read', { uid }),
+  markRead: (uid: string | null, platform: string | null = null) =>
+    invoke<void>('mark_intel_read', { uid, platform }),
   saveSettings: (settings: Settings) => invoke<Settings>('save_settings', { settings }),
   setTheme: (theme: string) => invoke<Settings>('set_theme', { theme }),
-  setTempBoost: (poolId: string, enabled: boolean) => invoke<Settings>('set_temp_boost', { poolId, enabled }),
   openExternal: (url: string) => invoke<void>('open_external', { url }),
 };

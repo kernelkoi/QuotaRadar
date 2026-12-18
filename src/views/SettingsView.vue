@@ -70,7 +70,14 @@ watch(
 );
 watch(
   () => props.dashboard.pools.map((p) => p.snapshot.pool_id),
-  () => ensurePlans(),
+  (ids) => {
+    // 仅为新出现的额度池补默认策略；这属于自动预置而非用户修改，不应标记为“有未保存的修改”
+    if (!ids.some((id) => !local.plans[id])) return;
+    const wasReady = ready;
+    ready = false;
+    ensurePlans();
+    if (wasReady) nextTick(() => (ready = true));
+  },
   { immediate: true }
 );
 
@@ -199,14 +206,14 @@ async function togglePoolBoost(id: string) {
         <div class="card">
           <div class="card-head">
             <div class="card-title">数据采集</div>
-            <button class="btn btn-sm" @click="emit('refresh')">立即采集</button>
+            <button class="btn btn-sm" @click="emit('refresh')">立即刷新</button>
           </div>
           <div class="form-row">
             <div>
               <div class="label">启用 OpenAI GPT / Codex 真实采集</div>
               <div class="desc">通过官方 <code>codex app-server</code> 的只读接口 <code>account/rateLimits/read</code> 读取；不读取凭证、不发推理请求、不兑换重置卡。</div>
             </div>
-            <button class="switch" :class="{ on: local.codex_enabled }" @click="local.codex_enabled = !local.codex_enabled"></button>
+            <button class="switch" :class="{ on: local.codex_enabled }" role="switch" :aria-checked="local.codex_enabled" aria-label="启用 OpenAI GPT / Codex 真实采集" @click="local.codex_enabled = !local.codex_enabled"></button>
           </div>
           <div class="form-row">
             <div>
@@ -214,7 +221,7 @@ async function togglePoolBoost(id: string) {
               <div class="desc">日常监控默认 5 分钟；检测到异常恢复时会 15 秒后二次采样确认。</div>
             </div>
             <div class="row">
-              <input class="input sm" type="number" min="1" max="240" v-model.number="local.refresh_provider_minutes" />
+              <input class="input sm" type="number" min="1" max="240" aria-label="额度采集间隔（分钟）" v-model.number="local.refresh_provider_minutes" />
               <span class="small muted">分钟</span>
             </div>
           </div>
@@ -229,19 +236,19 @@ async function togglePoolBoost(id: string) {
         <div class="card">
           <div class="card-head"><div class="card-title">Antigravity（AGY）数据来源</div></div>
           <div class="radio-cards">
-            <button class="radio-card" :class="{ on: local.agy_mode === 'cli' }" @click="local.agy_mode = 'cli'">
+            <button class="radio-card" :class="{ on: local.agy_mode === 'cli' }" :aria-pressed="local.agy_mode === 'cli'" @click="local.agy_mode = 'cli'">
               <div class="t">官方 CLI 采集（推荐）</div>
               <div class="d">调用已登录的 agy 只读命令 usage --json，界面标记“真实采集”</div>
             </button>
-            <button class="radio-card" :class="{ on: local.agy_mode === 'manual' }" @click="local.agy_mode = 'manual'">
+            <button class="radio-card" :class="{ on: local.agy_mode === 'manual' }" :aria-pressed="local.agy_mode === 'manual'" @click="local.agy_mode = 'manual'">
               <div class="t">手动输入</div>
               <div class="d">自行填写剩余额度，界面会标记“手动输入”</div>
             </button>
-            <button class="radio-card" :class="{ on: local.agy_mode === 'mock' }" @click="local.agy_mode = 'mock'">
+            <button class="radio-card" :class="{ on: local.agy_mode === 'mock' }" :aria-pressed="local.agy_mode === 'mock'" @click="local.agy_mode = 'mock'">
               <div class="t">模拟数据</div>
               <div class="d">仅用于体验规划流程，会明确标记“模拟数据”</div>
             </button>
-            <button class="radio-card" :class="{ on: local.agy_mode === 'off' }" @click="local.agy_mode = 'off'">
+            <button class="radio-card" :class="{ on: local.agy_mode === 'off' }" :aria-pressed="local.agy_mode === 'off'" @click="local.agy_mode = 'off'">
               <div class="t">关闭</div>
               <div class="d">不显示 Antigravity 卡片</div>
             </button>
@@ -259,15 +266,15 @@ async function togglePoolBoost(id: string) {
               <div class="row wrap">
                 <div class="field">
                   <label>剩余额度 (%)</label>
-                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 70" v-model.number="local.agy_manual.short_remaining_percent" />
+                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 70" aria-label="短周期剩余额度（%）" v-model.number="local.agy_manual.short_remaining_percent" />
                 </div>
                 <div class="field">
                   <label>窗口时长（分钟）</label>
-                  <input class="input sm" type="number" min="1" v-model.number="local.agy_manual.short_window_minutes" />
+                  <input class="input sm" type="number" min="1" aria-label="短周期窗口时长（分钟）" v-model.number="local.agy_manual.short_window_minutes" />
                 </div>
                 <div class="field" style="flex: 1; min-width: 190px">
                   <label>重置时间</label>
-                  <input class="input" type="datetime-local" :value="toLocalInput(local.agy_manual.short_resets_at)" @input="local.agy_manual.short_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
+                  <input class="input" type="datetime-local" aria-label="短周期重置时间" :value="toLocalInput(local.agy_manual.short_resets_at)" @input="local.agy_manual.short_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
                 </div>
                 <button class="btn btn-sm" @click="fillAgyNow('short')">设为现在 + 1 周期</button>
               </div>
@@ -277,15 +284,15 @@ async function togglePoolBoost(id: string) {
               <div class="row wrap">
                 <div class="field">
                   <label>剩余额度 (%)</label>
-                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 40" v-model.number="local.agy_manual.weekly_remaining_percent" />
+                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 40" aria-label="周额度剩余（%）" v-model.number="local.agy_manual.weekly_remaining_percent" />
                 </div>
                 <div class="field">
                   <label>窗口时长（分钟）</label>
-                  <input class="input sm" type="number" min="1" v-model.number="local.agy_manual.weekly_window_minutes" />
+                  <input class="input sm" type="number" min="1" aria-label="周额度窗口时长（分钟）" v-model.number="local.agy_manual.weekly_window_minutes" />
                 </div>
                 <div class="field" style="flex: 1; min-width: 190px">
                   <label>重置时间</label>
-                  <input class="input" type="datetime-local" :value="toLocalInput(local.agy_manual.weekly_resets_at)" @input="local.agy_manual.weekly_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
+                  <input class="input" type="datetime-local" aria-label="周额度重置时间" :value="toLocalInput(local.agy_manual.weekly_resets_at)" @input="local.agy_manual.weekly_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
                 </div>
                 <button class="btn btn-sm" @click="fillAgyNow('weekly')">设为现在 + 1 周期</button>
               </div>
@@ -305,7 +312,7 @@ async function togglePoolBoost(id: string) {
               <div class="label">tokenusage.dev 公开 JSON API</div>
               <div class="desc">官方账号重置公告的第三方监测记录（Codex / Antigravity）。只读、无需密钥；展示时保留来源署名链接。</div>
             </div>
-            <button class="switch" :class="{ on: local.tokenusage_enabled }" @click="local.tokenusage_enabled = !local.tokenusage_enabled"></button>
+            <button class="switch" :class="{ on: local.tokenusage_enabled }" role="switch" :aria-checked="local.tokenusage_enabled" aria-label="启用 tokenusage.dev 情报源" @click="local.tokenusage_enabled = !local.tokenusage_enabled"></button>
           </div>
           <div class="form-row">
             <div>
@@ -313,7 +320,7 @@ async function togglePoolBoost(id: string) {
               <div class="desc">默认 5 分钟；低于 5 分钟会按 5 分钟处理，以遵守数据源访问频率限制。</div>
             </div>
             <div class="row">
-              <input class="input sm" type="number" min="5" max="240" v-model.number="local.refresh_intel_minutes" />
+              <input class="input sm" type="number" min="5" max="240" aria-label="情报检查间隔（分钟）" v-model.number="local.refresh_intel_minutes" />
               <span class="small muted">分钟</span>
             </div>
           </div>
@@ -341,19 +348,19 @@ async function togglePoolBoost(id: string) {
               <span class="pill" :class="p.source === '模拟数据' ? 'warn' : p.source === '手动输入' ? 'info' : 'ok'">{{ p.source }}</span>
               <span class="spacer"></span>
               <div class="seg">
-                <button :class="{ on: planOf(p.id).mode === 'front_loaded' }" @click="planOf(p.id).mode = 'front_loaded'">前置消耗</button>
-                <button :class="{ on: planOf(p.id).mode === 'uniform' }" @click="planOf(p.id).mode = 'uniform'">均匀消耗</button>
+                <button :class="{ on: planOf(p.id).mode === 'front_loaded' }" :aria-pressed="planOf(p.id).mode === 'front_loaded'" @click="planOf(p.id).mode = 'front_loaded'">前置消耗</button>
+                <button :class="{ on: planOf(p.id).mode === 'uniform' }" :aria-pressed="planOf(p.id).mode === 'uniform'" @click="planOf(p.id).mode = 'uniform'">均匀消耗</button>
               </div>
             </div>
             <template v-if="planOf(p.id).mode === 'front_loaded'">
               <div class="phase-edit" v-for="ph in planOf(p.id).phases" :key="ph.key">
                 <span class="small">{{ ph.label }}</span>
                 <div class="row">
-                  <input class="input sm" type="number" step="0.5" min="0.1" max="60" v-model.number="ph.days" />
+                  <input class="input sm" type="number" step="0.5" min="0.1" max="60" :aria-label="`${ph.label}天数`" v-model.number="ph.days" />
                   <span class="small muted">天</span>
                 </div>
                 <div class="row">
-                  <input class="input sm" type="number" step="1" min="0" max="100" v-model.number="ph.share_percent" />
+                  <input class="input sm" type="number" step="1" min="0" max="100" :aria-label="`${ph.label}占比（%）`" v-model.number="ph.share_percent" />
                   <span class="small muted">%</span>
                 </div>
               </div>
@@ -365,16 +372,16 @@ async function togglePoolBoost(id: string) {
             <div class="row wrap" style="margin-top: 10px">
               <div class="field">
                 <label>应急储备比例 (%)</label>
-                <input class="input sm" type="number" min="0" max="50" step="1" v-model.number="planOf(p.id).reserve_percent" />
+                <input class="input sm" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 应急储备比例（%）`" v-model.number="planOf(p.id).reserve_percent" />
               </div>
               <div class="field">
                 <label>消耗偏差预警阈值 (pp)</label>
-                <input class="input sm" type="number" min="0" max="50" step="1" v-model.number="planOf(p.id).deviation_threshold_percent" />
+                <input class="input sm" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 消耗偏差预警阈值（pp）`" v-model.number="planOf(p.id).deviation_threshold_percent" />
               </div>
               <div class="field" style="flex: 1"></div>
               <div class="row">
                 <span class="small muted">临时加速消耗</span>
-                <button class="switch" :class="{ on: planOf(p.id).temp_boost }" @click="togglePoolBoost(p.id)"></button>
+                <button class="switch" :class="{ on: planOf(p.id).temp_boost }" role="switch" :aria-checked="planOf(p.id).temp_boost" :aria-label="`${p.label} 临时加速消耗`" @click="togglePoolBoost(p.id)"></button>
               </div>
             </div>
             <div class="small faint" style="margin-top: 6px">应急储备与预警阈值分开计算：偏差超过阈值记为偏快/偏慢；实际剩余跌破储备或按平均速度预计会跌破储备时记为“消耗过快”。</div>
@@ -385,38 +392,29 @@ async function togglePoolBoost(id: string) {
         <div class="card">
           <div class="card-head"><div class="card-title">系统通知</div></div>
           <div class="checkline">
-            <button class="switch" :class="{ on: local.notifications.enabled }" @click="local.notifications.enabled = !local.notifications.enabled"></button>
+            <button class="switch" :class="{ on: local.notifications.enabled }" role="switch" :aria-checked="local.notifications.enabled" aria-label="启用 Windows 系统通知" @click="local.notifications.enabled = !local.notifications.enabled"></button>
             <span>启用 Windows 系统通知</span>
           </div>
           <div class="checkline">
-            <button class="switch" :class="{ on: local.notifications.intel_new }" @click="local.notifications.intel_new = !local.notifications.intel_new" :disabled="!local.notifications.enabled"></button>
+            <button class="switch" :class="{ on: local.notifications.intel_new }" role="switch" :aria-checked="local.notifications.intel_new" aria-label="发现新重置情报时提醒" @click="local.notifications.intel_new = !local.notifications.intel_new" :disabled="!local.notifications.enabled"></button>
             <span>发现新重置情报时提醒</span>
           </div>
           <div class="checkline">
-            <button class="switch" :class="{ on: local.notifications.anomaly }" @click="local.notifications.anomaly = !local.notifications.anomaly" :disabled="!local.notifications.enabled"></button>
+            <button class="switch" :class="{ on: local.notifications.anomaly }" role="switch" :aria-checked="local.notifications.anomaly" aria-label="疑似提前重置或额度恢复等异常时提醒" @click="local.notifications.anomaly = !local.notifications.anomaly" :disabled="!local.notifications.enabled"></button>
             <span>疑似提前重置 / 额度恢复等异常时提醒（二次采样确认后）</span>
           </div>
           <div class="small muted">首次同步情报历史时不会产生通知。关闭窗口后程序留在系统托盘继续后台调度。</div>
         </div>
-
-        <!-- 外观 -->
-        <div class="card">
-          <div class="card-head"><div class="card-title">外观</div></div>
-          <div class="form-row">
-            <div>
-              <div class="label">主题</div>
-              <div class="desc">使用右上角的太阳 / 月亮按钮即可在浅色与深色之间即时切换，无需保存设置。</div>
-            </div>
-          </div>
-        </div>
       </div>
     </div>
 
-    <div class="save-bar">
-      <button class="btn btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存设置' }}</button>
-      <button class="btn" :disabled="saving" @click="resetLocal">放弃修改</button>
-      <span class="small" :class="dirty ? '' : 'muted'" :style="dirty ? 'color: var(--warn)' : ''">{{ dirty ? '有未保存的修改' : '当前设置已保存' }}</span>
-    </div>
+    <Transition name="savebar">
+      <div v-if="dirty || saving" class="save-bar">
+        <button class="btn btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存设置' }}</button>
+        <button class="btn" :disabled="saving" @click="resetLocal">放弃修改</button>
+        <span class="small" style="color: var(--warn)">{{ saving ? '正在保存…' : '有未保存的修改' }}</span>
+      </div>
+    </Transition>
 
     <div v-if="toast" class="toast">{{ toast }}</div>
   </div>
