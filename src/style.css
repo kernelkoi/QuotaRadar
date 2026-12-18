@@ -81,7 +81,9 @@
   --info: #256abf;
   --tint-info: rgba(35, 112, 205, 0.12);
   --track: #e7e6e1;
-  --reserve-block: #e2e0d9;
+  --reserve-block: #e3ce9c;
+  --reserve-stripe: rgba(120, 84, 20, 0.16);
+  --reserve-line: rgba(146, 101, 24, 0.5);
   --scrim: rgba(19, 19, 19, 0.32);
   --shadow: rgba(32, 32, 31, 0.1);
   --scrollbar: rgba(30, 30, 29, 0.22);
@@ -136,7 +138,9 @@
   --info: #5598e7;
   --tint-info: rgba(35, 112, 205, 0.24);
   --track: #2c2c2c;
-  --reserve-block: #3b3b3a;
+  --reserve-block: #4f4322;
+  --reserve-stripe: rgba(220, 170, 79, 0.16);
+  --reserve-line: rgba(220, 170, 79, 0.5);
   --scrim: rgba(0, 0, 0, 0.55);
   --shadow: rgba(0, 0, 0, 0.45);
   --scrollbar: rgba(255, 255, 255, 0.2);
@@ -1162,8 +1166,15 @@ code {
   bottom: 0;
   left: 0;
   border-radius: 999px 0 0 999px;
-  background: var(--reserve-block);
-  border-right: 1px solid var(--border-strong);
+  background-color: var(--reserve-block);
+  background-image: repeating-linear-gradient(
+    45deg,
+    var(--reserve-stripe) 0,
+    var(--reserve-stripe) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+  border-right: 1px solid var(--reserve-line);
 }
 .progress .plan-marker {
   position: absolute;
@@ -1222,7 +1233,7 @@ code {
   background: none;
 }
 .swatch.reserve {
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--reserve-line);
   background: var(--reserve-block);
 }
 
