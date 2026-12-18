@@ -38,7 +38,7 @@ docs/                        RESEARCH.md / ARCHITECTURE.md / screenshots
 5. 后端发出 `qr://updated` 事件，前端重新调用 `get_dashboard / get_planner / get_intel` 拉取视图。
 6. 窗口关闭时隐藏到托盘，后台继续调度；托盘菜单「退出 QuotaRadar」结束进程。
 
-主题切换由右上角按钮调用 `set_theme` 命令即时生效并持久化，不触发采集；保存设置（`save_settings`）立即返回，额度采集在后台执行完成后推送更新。
+主题仅支持浅色（默认）/ 深色，由右上角按钮调用 `set_theme` 命令即时生效并持久化，不触发采集；旧设置中的 `system` 在加载时迁移为 `light`。保存设置（`save_settings`）立即返回，额度采集在后台执行完成后推送更新。
 
 ## Key Files
 

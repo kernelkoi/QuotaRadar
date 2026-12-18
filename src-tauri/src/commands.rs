@@ -75,7 +75,7 @@ pub async fn save_settings(app: AppHandle, state: State<'_, Arc<AppState>>, sett
 #[tauri::command]
 pub fn set_theme(app: AppHandle, state: State<'_, Arc<AppState>>, theme: String) -> Result<Settings, String> {
     let mut s = state.settings();
-    s.theme = if matches!(theme.as_str(), "system" | "light" | "dark") { theme } else { "system".into() };
+    s.theme = if matches!(theme.as_str(), "light" | "dark") { theme } else { "light".into() };
     let saved = state.update_settings(s);
     let _ = app.emit("qr://updated", ());
     Ok(saved)

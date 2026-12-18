@@ -59,6 +59,22 @@ const reserveMax = computed(() => {
   return vals.length ? Math.max(...vals) : 0;
 });
 
+const MAX_MARKERS = 8;
+type MarkerPoint = { x: number; y: number; at: number; remaining: number; key: number };
+
+// 采样点较多时等距抽取少量标记点，避免标记在“现在”附近堆叠成杂乱形状
+function pickMarkers(pts: MarkerPoint[]): MarkerPoint[] {
+  if (pts.length <= MAX_MARKERS) return pts;
+  const out: MarkerPoint[] = [];
+  const last = pts.length - 1;
+  for (let i = 0; i < MAX_MARKERS; i++) {
+    const idx = Math.round((last * i) / (MAX_MARKERS - 1));
+    const p = pts[idx];
+    if (!out.length || out[out.length - 1].key !== p.key) out.push(p);
+  }
+  return out;
+}
+
 const built = computed(() => {
   const a = t0.value ?? 0;
   const b = t1.value ?? 1;
@@ -66,13 +82,13 @@ const built = computed(() => {
     const planPath = s.curve
       .map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.ts).toFixed(1)},${y(p.plan_remaining).toFixed(1)}`)
       .join(' ');
-    const pts = s.samples
+    const pts: MarkerPoint[] = s.samples
       .filter((p) => p.captured_at >= a - 5 && p.captured_at <= b + 5)
       .slice()
       .sort((p, q) => p.captured_at - q.captured_at)
       .map((p) => ({ x: x(p.captured_at), y: y(p.remaining_percent), at: p.captured_at, remaining: p.remaining_percent, key: p.captured_at }));
     const actualPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-    return { ...s, planPath, actualPath, pts };
+    return { ...s, planPath, actualPath, markers: pickMarkers(pts) };
   });
 });
 
@@ -118,17 +134,18 @@ const nowInRange = computed(
         <!-- 各池实际曲线（实线 + 标记） -->
         <g v-for="s in built" :key="`actual-${s.id}`">
           <path v-if="s.actualPath" :d="s.actualPath" fill="none" :stroke="s.color" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
-          <template v-for="p in s.pts" :key="p.key">
-            <circle v-if="s.marker === 'circle'" :cx="p.x" :cy="p.y" r="3" :fill="s.color">
-              <title>{{ s.label }} · {{ fmtDateTime(p.at) }} · 剩余 {{ fmtPct(p.remaining, 1) }}</title>
-            </circle>
-            <rect v-else-if="s.marker === 'square'" :x="p.x - 2.7" :y="p.y - 2.7" width="5.4" height="5.4" rx="0.8" :fill="s.color">
-              <title>{{ s.label }} · {{ fmtDateTime(p.at) }} · 剩余 {{ fmtPct(p.remaining, 1) }}</title>
-            </rect>
-            <path v-else :d="`M${p.x.toFixed(1)},${(p.y - 3.4).toFixed(1)} L${(p.x + 3.2).toFixed(1)},${(p.y + 2.4).toFixed(1)} L${(p.x - 3.2).toFixed(1)},${(p.y + 2.4).toFixed(1)} Z`" :fill="s.color">
-              <title>{{ s.label }} · {{ fmtDateTime(p.at) }} · 剩余 {{ fmtPct(p.remaining, 1) }}</title>
-            </path>
-          </template>
+          <circle
+            v-for="p in s.markers"
+            :key="p.key"
+            :cx="p.x"
+            :cy="p.y"
+            r="2.8"
+            :fill="s.color"
+            stroke="var(--bg)"
+            stroke-width="1.2"
+          >
+            <title>{{ s.label }} · {{ fmtDateTime(p.at) }} · 剩余 {{ fmtPct(p.remaining, 1) }}</title>
+          </circle>
         </g>
 
         <!-- 当前时间标记 -->

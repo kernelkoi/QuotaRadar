@@ -109,7 +109,7 @@ pub struct Settings {
     pub refresh_provider_minutes: u32,
     pub refresh_intel_minutes: u32,
     pub notifications: NotificationSettings,
-    /// system | light | dark
+    /// light | dark
     pub theme: String,
     pub codex_enabled: bool,
     /// cli | manual | mock | off
@@ -129,7 +129,7 @@ impl Default for Settings {
                 intel_new: true,
                 anomaly: true,
             },
-            theme: "system".into(),
+            theme: "light".into(),
             codex_enabled: true,
             agy_mode: "cli".into(),
             agy_manual: AgyManual::default(),

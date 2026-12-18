@@ -88,27 +88,24 @@ function openPlanner(target: { poolId: string; windowKind: string }) {
   tab.value = 'planner';
 }
 
-const mq = window.matchMedia('(prefers-color-scheme: dark)');
-type ThemePref = 'system' | 'light' | 'dark';
+type ThemePref = 'light' | 'dark';
 const THEME_KEY = 'qr_theme';
-const THEME_ORDER: ThemePref[] = ['system', 'light', 'dark'];
+const THEME_ORDER: ThemePref[] = ['light', 'dark'];
 function readThemePref(): ThemePref {
   try {
     const v = localStorage.getItem(THEME_KEY);
-    if (v === 'system' || v === 'light' || v === 'dark') return v;
+    if (v === 'light' || v === 'dark') return v;
   } catch {
     // 忽略本地存储不可用
   }
-  return 'system';
+  return 'light';
 }
 const themePref = ref<ThemePref>(readThemePref());
-const isDark = ref(false);
-const themeName = computed(() => (themePref.value === 'system' ? '跟随系统' : themePref.value === 'light' ? '浅色' : '深色'));
-const themeIcon = computed(() => (themePref.value === 'system' ? 'system' : isDark.value ? 'moon' : 'sun'));
+const isDark = computed(() => themePref.value === 'dark');
+const themeName = computed(() => (themePref.value === 'light' ? '浅色' : '深色'));
+const themeIcon = computed(() => (isDark.value ? 'moon' : 'sun'));
 function applyTheme() {
-  const resolved = themePref.value === 'dark' || (themePref.value === 'system' && mq.matches) ? 'dark' : 'light';
-  isDark.value = resolved === 'dark';
-  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.theme = themePref.value;
 }
 // 首屏渲染前先应用本地缓存主题，避免启动时闪烁
 applyTheme();
@@ -124,7 +121,7 @@ function setThemePref(t: ThemePref) {
 watch(
   () => dashboard.value?.settings.theme,
   (t) => {
-    if ((t === 'system' || t === 'light' || t === 'dark') && t !== themePref.value) {
+    if ((t === 'light' || t === 'dark') && t !== themePref.value) {
       setThemePref(t);
     }
   }
@@ -170,7 +167,6 @@ function closeWindow() {
 
 onMounted(async () => {
   applyTheme();
-  mq.addEventListener('change', applyTheme);
   // 先注册监听再加载，避免错过启动时自动刷新发出的 qr://updated 事件
   unlisten = await listen('qr://updated', () => load());
   await load();
@@ -180,7 +176,6 @@ onMounted(async () => {
 onUnmounted(() => {
   if (unlisten) unlisten();
   if (tickTimer) window.clearInterval(tickTimer);
-  mq.removeEventListener('change', applyTheme);
 });
 
 const unread = computed(() => dashboard.value?.unread_count ?? 0);

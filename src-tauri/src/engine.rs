@@ -55,10 +55,14 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: Store) -> Arc<Self> {
-        let settings: Settings = store
+        let mut settings: Settings = store
             .get_kv("settings")
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        // 旧版本默认使用跟随系统（system），现在统一迁移为浅色
+        if !matches!(settings.theme.as_str(), "light" | "dark") {
+            settings.theme = "light".into();
+        }
         let client = reqwest::Client::builder()
             .user_agent(tokenusage::USER_AGENT)
             .build()
@@ -85,8 +89,8 @@ impl AppState {
         // 基础校验
         new_settings.refresh_provider_minutes = new_settings.refresh_provider_minutes.clamp(1, 240);
         new_settings.refresh_intel_minutes = new_settings.refresh_intel_minutes.clamp(5, 240);
-        if !matches!(new_settings.theme.as_str(), "system" | "light" | "dark") {
-            new_settings.theme = "system".into();
+        if !matches!(new_settings.theme.as_str(), "light" | "dark") {
+            new_settings.theme = "light".into();
         }
         if !matches!(new_settings.agy_mode.as_str(), "cli" | "manual" | "mock" | "off") {
             new_settings.agy_mode = "cli".into();
@@ -383,6 +387,31 @@ fn stale_after_secs(settings: &Settings) -> i64 {
     ((settings.refresh_provider_minutes as i64) * 60 * 2).max(600)
 }
 
+/// 同一平台内的额度池展示顺序：Antigravity 的 Gemini Models 排在 Claude and GPT models 前面。
+fn pool_order_rank(snap: &PoolSnapshot) -> u8 {
+    if snap.platform != PLATFORM_AGY {
+        return 0;
+    }
+    let label = snap.pool_label.to_lowercase();
+    if label.contains("gemini") {
+        0
+    } else if label.contains("claude") || label.contains("gpt") {
+        2
+    } else {
+        1
+    }
+}
+
+/// 窗口展示顺序：周额度在前，短周期在后；同类型按窗口时长从长到短。
+fn window_order_rank(w: &QuotaWindow) -> (u8, i64) {
+    let rank = match w.kind.as_str() {
+        "weekly" => 0,
+        "short" => 1,
+        _ => 2,
+    };
+    (rank, -w.window_minutes.unwrap_or(0))
+}
+
 pub fn build_dashboard(state: &AppState) -> Dashboard {
     let now = now_ts();
     let settings = state.settings();
@@ -442,6 +471,8 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             };
             windows_out.push(WindowView { window: w.clone(), eval, pace, plan: plan.clone() });
         }
+        // 固定展示顺序：周额度在前，5 小时（短周期）在后
+        windows_out.sort_by_key(|wv| window_order_rank(&wv.window));
 
         // 近 48 小时内的官方重置类公告 → 平台卡片提醒（不含仅发放重置卡或未分类公告）
         let intel_alert = state.store.latest_reset_alert(&snap.platform, now - 48 * 3600);
@@ -464,6 +495,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     pools_out.sort_by(|a, b| {
         platform_rank(&a.snapshot.platform)
             .cmp(&platform_rank(&b.snapshot.platform))
+            .then_with(|| pool_order_rank(&a.snapshot).cmp(&pool_order_rank(&b.snapshot)))
             .then_with(|| a.snapshot.pool_id.cmp(&b.snapshot.pool_id))
     });
 
@@ -825,5 +857,47 @@ mod tests {
         state.store.save_pool_snapshot(&snap);
         let d = build_dashboard(&state);
         assert!(d.pools.is_empty());
+    }
+
+    #[test]
+    fn dashboard_orders_gemini_before_claude_and_weekly_before_short() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let mut s = Settings::default();
+        s.codex_enabled = false;
+        s.agy_mode = "cli".into();
+        state.update_settings(s);
+        let make = |pool_id: &str, label: &str| {
+            let mut snap = test_snapshot("agy", pool_id, "agy-cli", now, 60.0, now + 86400, 300);
+            snap.pool_label = label.into();
+            snap.windows.push(QuotaWindow {
+                kind: "weekly".into(),
+                label: "周额度".into(),
+                used_percent: 40.0,
+                remaining_percent: 60.0,
+                window_minutes: Some(10080),
+                resets_at: Some(now + 3 * 86400),
+            });
+            snap
+        };
+        state.store.save_pool_snapshot(&make("agy:cli:3p", "Antigravity · Claude and GPT models"));
+        state.store.save_pool_snapshot(&make("agy:cli:gemini", "Antigravity · Gemini Models"));
+        let d = build_dashboard(&state);
+        let labels: Vec<&str> = d.pools.iter().map(|p| p.snapshot.pool_label.as_str()).collect();
+        assert_eq!(labels, vec!["Antigravity · Gemini Models", "Antigravity · Claude and GPT models"]);
+        for pool in &d.pools {
+            let kinds: Vec<&str> = pool.windows.iter().map(|w| w.window.kind.as_str()).collect();
+            assert_eq!(kinds, vec!["weekly", "short"]);
+        }
+    }
+
+    #[test]
+    fn legacy_system_theme_migrates_to_light() {
+        let store = Store::open_memory().unwrap();
+        let mut old = Settings::default();
+        old.theme = "system".into();
+        store.set_kv("settings", &serde_json::to_string(&old).unwrap());
+        let state = AppState::new(store);
+        assert_eq!(state.settings().theme, "light");
     }
 }

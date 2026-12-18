@@ -219,7 +219,6 @@ export interface MultiSeries {
   id: string;
   label: string;
   color: string;
-  marker: 'circle' | 'square' | 'triangle';
   curve: CurvePoint[];
   samples: PlannerSample[];
   windowStart: number | null;

@@ -264,7 +264,6 @@ function openPool(id: string) {
 }
 
 const SERIES_COLORS = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)', 'var(--chart-6)'];
-const SERIES_MARKERS: MultiSeries['marker'][] = ['circle', 'square', 'triangle'];
 
 function seriesColor(i: number): string {
   return SERIES_COLORS[i % SERIES_COLORS.length];
@@ -290,7 +289,6 @@ const allSeries = computed<MultiSeries[]>(() => {
       id: e.pool.snapshot.pool_id,
       label: `${e.pool.snapshot.pool_label} · ${v.window.label}`,
       color: seriesColor(idx),
-      marker: SERIES_MARKERS[idx % SERIES_MARKERS.length],
       curve: v.curve,
       samples: v.samples,
       windowStart: windowStartOf(v),
