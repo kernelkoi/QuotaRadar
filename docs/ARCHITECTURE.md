@@ -56,3 +56,5 @@ docs/                        RESEARCH.md / ARCHITECTURE.md / screenshots
 - **Test:** `cd src-tauri && cargo test`
 - **Run:** `pnpm tauri dev`
 - **Release exe:** `pnpm tauri build --no-bundle`
+- **Installers:** `pnpm tauri build`（生成 NSIS / MSI 到 `src-tauri/target/release/bundle/`；需先退出运行中的 `quotaradar.exe`）
+- **Release:** 推送 `v*` tag 触发 `.github/workflows/release.yml` 自动构建并发布 GitHub Release；手动流程见 README「发版」

@@ -27,10 +27,19 @@ QuotaRadar 是本地优先的 AI 额度管理与重置情报 Demo：Tauri 2（Ru
 ```bash
 pnpm install
 pnpm tauri dev                 # 开发
+pnpm tauri build               # 完整构建：exe + NSIS/MSI 安装包（先退出运行中的 quotaradar.exe）
 pnpm tauri build --no-bundle   # 产物 src-tauri/target/release/quotaradar.exe
 pnpm build                     # vue-tsc + vite build
 cd src-tauri && cargo test     # 后端单元测试
 ```
+
+## 发版
+
+- 版本号两处同步：`package.json` 与 `src-tauri/tauri.conf.json` 的 `version`（`CHANGELOG.md` 同步整理）。
+- 自动发布：推送 `v*` tag（`git tag vX.Y.Z && git push origin vX.Y.Z`）触发 `.github/workflows/release.yml`，在 `windows-latest` 用 `tauri-apps/tauri-action@v1` 构建 NSIS + MSI 并发布 GitHub Release（`contents: write` + `GITHUB_TOKEN`）；工作流不监听 `main` 提交，tag 须指向包含该工作流的提交。
+- 手动兜底：`pnpm tauri build` 后在 `src-tauri/target/release/bundle/{nsis,msi}/` 取安装包，用 `gh release create vX.Y.Z ...` 上传。打包前必须退出运行中的 `quotaradar.exe`，否则覆盖 exe 时报 `拒绝访问 (os error 5)`；首次构建会下载 NSIS/WiX。
+- 安装包未签名（SmartScreen 提示属预期），目前仅 Windows 版本。
+- 创建 tag、推送与发布 Release 须用户明确授权（同下方提交/推送规则）。
 
 ## 安全红线（不得违反）
 

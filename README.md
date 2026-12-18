@@ -77,6 +77,30 @@ pnpm build          # vue-tsc 类型检查 + 前端构建
 
 本地数据位置：`%APPDATA%\dev.quotaradar.app\quotaradar.db`（SQLite，WAL 模式）。删除该目录即可重置全部本地数据。
 
+## 发版
+
+1. 同步修改版本号：`package.json` 与 `src-tauri/tauri.conf.json` 的 `version` 保持一致（如 `0.2.0`），并把 `CHANGELOG.md` 的 `[Unreleased]` 整理为新版本条目。
+2. 提交并推送 `main`。
+3. 打 tag 并推送：
+
+   ```bash
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+4. `.github/workflows/release.yml` 收到 `v*` tag 推送后，会在 `windows-latest` 上自动执行 `pnpm tauri build`，生成 NSIS（`QuotaRadar_*_x64-setup.exe`）与 MSI（`QuotaRadar_*_x64_en-US.msi`）安装包并直接发布为 GitHub Release。工作流只监听 tag 推送，不监听 `main` 提交；tag 必须指向包含工作流的提交。
+
+手动发版兜底（本地已登录 `gh`）：
+
+```bash
+pnpm tauri build    # 生成 src-tauri/target/release/bundle/{nsis,msi}/
+gh release create v0.2.0 --title "QuotaRadar v0.2.0" --notes "更新说明" \
+  src-tauri/target/release/bundle/nsis/*.exe \
+  src-tauri/target/release/bundle/msi/*.msi
+```
+
+注意事项：打包前先退出正在运行的 `quotaradar.exe`，否则无法覆盖可执行文件（`failed to remove file ... 拒绝访问 (os error 5)`）；首次构建会下载 NSIS / WiX 打包工具。安装包未做代码签名，Windows 首次运行会出现 SmartScreen 提示（「更多信息 → 仍要运行」），目前仅提供 Windows 版本。
+
 ## 功能与数据真实性
 
 | 功能 | 状态 | 数据来源 | UI 标记 |
@@ -157,7 +181,7 @@ QuotaRadar/
 - 预计耗尽时间在历史跨度不足 1 小时时显示「历史数据不足」。
 - 只保留最近 60 天采样；`nerfwatch` 等其他公开接口未接入。
 - 窗口关闭后隐藏到托盘继续后台调度；从托盘菜单「退出 QuotaRadar」才会真正结束进程。
-- 本项目为 Demo，不含安装器、自动更新、MCP Server、云同步。
+- 本项目为 Demo，只提供 Windows 安装包（NSIS / MSI），不含自动更新、MCP Server、云同步。
 - 资源占用实测（Windows 11，空闲）：Rust 主进程约 30 MB；连同 WebView2 子进程合计工作集约 490–540 MB，私有内存约 250 MB。WebView2 是主要占用来源。
 
 ## 技术调研

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- GitHub Releases 自动发布工作流（`.github/workflows/release.yml`，推送 `v*` tag 自动构建并发布 Windows NSIS / MSI 安装包）与 README 下载、发版说明。
+
 ### Changed
 
 - 外观默认浅色，移除“跟随系统”选项；旧 `system` 设置自动迁移为 `light`。

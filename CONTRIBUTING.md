@@ -32,6 +32,10 @@ pnpm tauri build --no-bundle    # 生成 src-tauri/target/release/quotaradar.exe
 - 不要在提交中包含密钥、本地数据库（`%APPDATA%\dev.quotaradar.app`）、截图中的个人账号信息或构建产物。
 - 提交信息建议使用 Conventional Commits 风格（如 `feat:`、`fix:`、`docs:`）。
 
+## 发版
+
+由维护者操作，完整流程见 README 的「发版」一节：同步两处版本号与 `CHANGELOG.md` 后推送 `v*` tag，由 `.github/workflows/release.yml` 自动构建并发布 Windows 安装包到 GitHub Releases。
+
 ## Pull Requests
 
 - 说明要解决的问题与改动范围。
