@@ -81,6 +81,7 @@ export interface Pace {
   required_per_hour: number | null;
   speed_ratio: number | null;
   eta_exhaust_at: number | null;
+  projected_reset_remaining: number | null;
   exhausted_before_reset: boolean | null;
 }
 
@@ -212,6 +213,18 @@ export interface DayBudget {
 export interface WindowRef {
   kind: string;
   label: string;
+}
+
+export interface MultiSeries {
+  id: string;
+  label: string;
+  color: string;
+  marker: 'circle' | 'square' | 'triangle';
+  curve: CurvePoint[];
+  samples: PlannerSample[];
+  windowStart: number | null;
+  resetsAt: number | null;
+  reserve: number;
 }
 
 export interface PlannerView {

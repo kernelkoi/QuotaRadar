@@ -227,7 +227,7 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
 
     // 账户切换：以池级 account_hint 比较
     if let (Some(prev), Some(cur)) = (prev_account_hint, snap.account_hint.as_deref()) {
-        if !prev.is_empty() && !cur.is_empty() && prev != cur && !store.has_recent_event(&snap.platform, &snap.pool_id, "account_switch", "", now - 3600) {
+        if !prev.is_empty() && !cur.is_empty() && prev != cur && !store.has_recent_event(&snap.platform, &snap.pool_id, "account_switch", None, now - 3600) {
             events.push(NewEvent {
                 platform: snap.platform.clone(),
                 pool_id: snap.pool_id.clone(),
@@ -489,5 +489,12 @@ mod tests {
         store.save_pool_snapshot(&snap(NOW - 60, 80.0, reset, Some("…aaa111")));
         let a = analyze_snapshot(&store, &snap(NOW, 80.0, reset, Some("…bbb222")), Some("…aaa111"), NOW);
         assert!(a.events.iter().any(|e| e.kind == "account_switch"));
+        // 模拟调用方落库：window_kind 为 NULL（池级事件）
+        let ev = a.events.iter().find(|e| e.kind == "account_switch").unwrap();
+        store.add_event(&ev.platform, &ev.pool_id, &ev.kind, ev.window_kind.as_deref(), NOW, &ev.title, &ev.detail, "");
+        // 下一周期账户提示仍是新账户 → 1 小时内不应重复产生账户切换事件
+        store.save_pool_snapshot(&snap(NOW, 80.0, reset, Some("…bbb222")));
+        let b = analyze_snapshot(&store, &snap(NOW + 300, 80.0, reset, Some("…bbb222")), Some("…bbb222"), NOW + 300);
+        assert!(b.events.iter().all(|e| e.kind != "account_switch"), "同一账户切换不应重复通知");
     }
 }

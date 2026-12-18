@@ -9,32 +9,53 @@ pub const CREDIT_AGY: &str = "https://tokenusage.dev/antigravity-reset";
 pub const USER_AGENT: &str = "QuotaRadar/0.1 (local desktop quota monitor)";
 
 /// 解析 RFC3339 时间戳为 Unix 秒。支持 Z 与 ±HH:MM 时区。
+/// 全程按字节解析，避免对非 ASCII 输入做字符串切片时 panic。
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let s = s.trim();
-    if s.len() < 20 {
+    let b = s.as_bytes();
+    if b.len() < 20 {
         return None;
     }
-    let b = s.as_bytes();
     if b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
         return None;
     }
-    let y: i64 = s[0..4].parse().ok()?;
-    let m: u32 = s[5..7].parse().ok()?;
-    let d: u32 = s[8..10].parse().ok()?;
-    let hh: i64 = s[11..13].parse().ok()?;
-    let mm: i64 = s[14..16].parse().ok()?;
-    let ss: i64 = s[17..19].parse().ok()?;
-    let mut rest = &s[19..];
-    if rest.starts_with('.') {
-        let end = rest[1..].find(|c: char| !c.is_ascii_digit()).map(|i| i + 1).unwrap_or(rest.len());
-        rest = &rest[end..];
+    fn digits(b: &[u8], start: usize, len: usize) -> Option<i64> {
+        let slice = b.get(start..start + len)?;
+        let mut n = 0i64;
+        for &c in slice {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            n = n * 10 + (c - b'0') as i64;
+        }
+        Some(n)
     }
+    let y: i64 = digits(b, 0, 4)?;
+    let m: u32 = digits(b, 5, 2)? as u32;
+    let d: u32 = digits(b, 8, 2)? as u32;
+    let hh: i64 = digits(b, 11, 2)?;
+    let mm: i64 = digits(b, 14, 2)?;
+    let ss: i64 = digits(b, 17, 2)?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let mut i = 19usize;
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while b.get(i).is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    let rest = &b[i..];
     let offset = match rest {
-        "Z" | "z" | "" => 0,
-        tz if tz.len() == 6 && (tz.starts_with('+') || tz.starts_with('-')) && tz.as_bytes()[3] == b':' => {
-            let sign = if tz.starts_with('-') { -1 } else { 1 };
-            let oh: i64 = tz[1..3].parse().ok()?;
-            let om: i64 = tz[4..6].parse().ok()?;
+        [] | [b'Z'] | [b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let sign = if *sign == b'-' { -1 } else { 1 };
+            let oh = digits(rest, 1, 2)?;
+            let om = digits(rest, 4, 2)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
             sign * (oh * 3600 + om * 60)
         }
         _ => return None,
@@ -75,19 +96,22 @@ struct RawReset {
     reset_type: Option<String>,
 }
 
-pub async fn fetch(client: &reqwest::Client, now: i64) -> Result<Vec<IntelItem>, String> {
+/// 拉取全部平台情报。返回 (items, errors)：部分平台失败时仍返回成功的条目，同时保留错误信息。
+pub async fn fetch(client: &reqwest::Client, now: i64) -> (Vec<IntelItem>, Vec<String>) {
+    // 两个数据源并行请求，缩短刷新等待时间
+    let (codex, agy) = tokio::join!(
+        fetch_one(client, "codex", API_CODEX, now),
+        fetch_one(client, "agy", API_AGY, now)
+    );
     let mut out = Vec::new();
     let mut errs = Vec::new();
-    for (platform, url) in [("codex", API_CODEX), ("agy", API_AGY)] {
-        match fetch_one(client, platform, url, now).await {
+    for res in [codex, agy] {
+        match res {
             Ok(mut v) => out.append(&mut v),
             Err(e) => errs.push(e),
         }
     }
-    if out.is_empty() && !errs.is_empty() {
-        return Err(errs.join("；"));
-    }
-    Ok(out)
+    (out, errs)
 }
 
 async fn fetch_one(client: &reqwest::Client, platform: &str, url: &str, now: i64) -> Result<Vec<IntelItem>, String> {

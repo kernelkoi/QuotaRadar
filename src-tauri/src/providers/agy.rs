@@ -170,10 +170,13 @@ async fn run_usage_json() -> Result<String, String> {
             let mut limited = stdout.take(AGY_OUTPUT_LIMIT + 1);
             let _ = limited.read_to_end(&mut out).await;
         }
-        let status = child.wait().await.map_err(|e| format!("等待 agy usage 退出失败：{e}"))?;
         if out.len() as u64 > AGY_OUTPUT_LIMIT {
+            // 输出超限时立即结束子进程，避免停止读取后子进程阻塞在管道写入
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             return Err("agy usage 输出超过 1 MiB 限制".into());
         }
+        let status = child.wait().await.map_err(|e| format!("等待 agy usage 退出失败：{e}"))?;
         if !status.success() {
             return Err(format!(
                 "agy usage 执行失败（退出码 {}）；请确认已安装 agy ≥ 1.5.22 并已登录 Antigravity CLI",

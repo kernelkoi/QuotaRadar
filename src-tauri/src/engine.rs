@@ -102,15 +102,37 @@ impl AppState {
     }
 
     /// 手动刷新：依次执行额度采集与情报采集（与调度周期共用同一把锁）。
-    pub async fn refresh_now(&self) {
+    /// 返回 (异常通知, 新情报)，由调用方统一派发通知。
+    pub async fn refresh_now(&self) -> (Vec<Notice>, Vec<IntelItem>) {
         let _guard = self.cycle_lock.lock().await;
-        self.run_provider_cycle_inner().await;
-        self.run_intel_cycle_inner().await;
+        let notices = self.run_provider_cycle_inner().await;
+        let new_items = self.run_intel_cycle_inner().await;
+        (notices, new_items)
     }
 
     pub async fn run_provider_cycle(&self) -> Vec<Notice> {
         let _guard = self.cycle_lock.lock().await;
         self.run_provider_cycle_inner().await
+    }
+
+    /// 仅当额度采集到期（或有待确认的二次采样）时才执行。
+    /// 拿到锁后重新检查到期时间，避免与手动刷新/保存设置触发的采集重复执行。
+    pub async fn run_provider_cycle_if_due(&self) -> Option<Vec<Notice>> {
+        let _guard = self.cycle_lock.lock().await;
+        let now = now_ts();
+        let settings = self.settings();
+        let (last, recheck) = {
+            let rt = self.runtime.lock().unwrap();
+            (rt.last_provider_cycle_at, rt.recheck_at)
+        };
+        let due = last
+            .map(|t| now - t >= settings.refresh_provider_minutes as i64 * 60)
+            .unwrap_or(true)
+            || recheck.map(|t| now >= t).unwrap_or(false);
+        if !due {
+            return None;
+        }
+        Some(self.run_provider_cycle_inner().await)
     }
 
     async fn run_provider_cycle_inner(&self) -> Vec<Notice> {
@@ -120,32 +142,46 @@ impl AppState {
         let mut notices: Vec<Notice> = Vec::new();
         let mut needs_recheck = false;
 
-        let codex_res = providers::collect_codex(settings.codex_enabled).await;
-        let agy_res = providers::collect_agy(&settings, now).await;
+        // Codex（最长 25s）与 AGY（最长 45s）并行采集，缩短整体等待时间
+        let (codex_res, agy_res) = tokio::join!(
+            providers::collect_codex(settings.codex_enabled),
+            providers::collect_agy(&settings, now)
+        );
         let results = vec![codex_res, agy_res];
 
-        for res in results {
+        for mut res in results {
             let platform = res.platform.clone();
             let prev_rt = self.runtime.lock().unwrap().providers.get(&platform).cloned();
             let success_state = res.state == "ok" || res.state == "unconfigured";
 
-            if res.state == "disabled" {
-                // 关闭的平台的旧缓存不再展示
+            if res.state == "disabled" || res.state == "unconfigured" {
+                // 关闭/未配置时只清理缓存快照与待确认状态；保留采样历史，
+                // 避免用户临时关闭平台或切换来源后丢失历史曲线与速度估算（采样按 pool_id 隔离）。
                 self.store.delete_pool_state(&platform, None);
-            }
-            if res.state == "unconfigured" {
-                // 未配置（例如 AGY 手动数据清空）时不展示旧快照
-                self.store.delete_pool_state(&platform, None);
+                self.store.delete_kv_prefix(&format!("pending:{platform}:"));
             }
             if success_state && !res.snapshots.is_empty() {
-                // 清理该平台下已不存在的池（例如 manual ↔ mock 切换）
+                // 清理该平台下已不存在的池的缓存快照与 pending；采样按 pool_id 隔离，保留历史
                 let ids: Vec<String> = res.snapshots.iter().map(|s| s.pool_id.clone()).collect();
+                for old_id in self.store.pool_ids(&platform) {
+                    if !ids.contains(&old_id) {
+                        self.store.delete_kv_prefix(&format!("pending:{platform}:{old_id}:"));
+                    }
+                }
                 self.store.delete_pool_state(&platform, Some(&ids));
-                for snap in &res.snapshots {
-                    let prev_hint = prev_snaps
+                for snap in &mut res.snapshots {
+                    let prev_snap = prev_snaps
                         .iter()
-                        .find(|p| p.platform == snap.platform && p.pool_id == snap.pool_id)
-                        .and_then(|p| p.account_hint.clone());
+                        .find(|p| p.platform == snap.platform && p.pool_id == snap.pool_id);
+                    if snap.source == "manual" {
+                        // 手动数据不会自动更新：内容未变时沿用上次采集时间，避免界面显示“刚刚采集”。
+                        if let Some(prev) = prev_snap.filter(|p| p.source == "manual") {
+                            if same_window_values(&prev.windows, &snap.windows) {
+                                snap.captured_at = prev.captured_at;
+                            }
+                        }
+                    }
+                    let prev_hint = prev_snap.and_then(|p| p.account_hint.clone());
                     let analysis = events::analyze_snapshot(&self.store, snap, prev_hint.as_deref(), now);
                     self.store.save_pool_snapshot(snap);
                     for ev in analysis.events {
@@ -206,13 +242,29 @@ impl AppState {
         self.run_intel_cycle_inner().await
     }
 
+    /// 仅当情报检查到期时才执行；拿到锁后重新检查，避免重复请求数据源。
+    pub async fn run_intel_cycle_if_due(&self) -> Option<Vec<IntelItem>> {
+        let _guard = self.cycle_lock.lock().await;
+        let now = now_ts();
+        let settings = self.settings();
+        let last = self.runtime.lock().unwrap().last_intel_cycle_at;
+        let due = last
+            .map(|t| now - t >= settings.refresh_intel_minutes as i64 * 60)
+            .unwrap_or(true);
+        if !due {
+            return None;
+        }
+        Some(self.run_intel_cycle_inner().await)
+    }
+
     async fn run_intel_cycle_inner(&self) -> Vec<IntelItem> {
         let now = now_ts();
         let settings = self.settings();
         if !settings.tokenusage_enabled {
             let mut rt = self.runtime.lock().unwrap();
             rt.last_intel_cycle_at = Some(now);
-            rt.intel_error = Some("情报源已在设置中关闭".into());
+            // 用户在设置中主动关闭情报源不是错误，不应显示为红色失败状态
+            rt.intel_error = None;
             return vec![];
         }
         let (items, errors) = intelligence::fetch_all(&self.client, true, now).await;
@@ -241,6 +293,16 @@ impl AppState {
         }
         new_items
     }
+}
+
+fn same_window_values(a: &[QuotaWindow], b: &[QuotaWindow]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.kind == y.kind
+                && (x.remaining_percent - y.remaining_percent).abs() < 1e-9
+                && x.resets_at == y.resets_at
+                && x.window_minutes == y.window_minutes
+        })
 }
 
 pub fn sanitize_plan(plan: &mut PlanConfig) {
@@ -328,7 +390,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     let mut pools_out: Vec<PoolView> = Vec::new();
     let recent_since = now - 24 * 3600;
 
-    let latest_intel = state.store.list_intel(None, false, 200);
+    let latest_intel = state.store.list_intel(None, false, 6);
 
     for snap in state.store.load_pool_snapshots() {
         // 平台被禁用时不展示
@@ -366,7 +428,9 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
 
         let mut windows_out = Vec::new();
         for w in &snap.windows {
-            let samples = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, recent_since);
+            // 只取当前窗口内的采样估算近期速度，避免上一周期的采样污染斜率
+            let since = planner::window_sample_since(recent_since, w.resets_at, w.window_minutes);
+            let samples = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, since);
             let pts: Vec<SamplePoint> = samples
                 .iter()
                 .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
@@ -379,11 +443,8 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             windows_out.push(WindowView { window: w.clone(), eval, pace, plan: plan.clone() });
         }
 
-        // 近 48 小时内的官方公告 → 平台卡片提醒
-        let intel_alert = latest_intel
-            .iter()
-            .find(|it| it.platform == snap.platform && it.posted_at >= now - 48 * 3600)
-            .cloned();
+        // 近 48 小时内的官方重置类公告 → 平台卡片提醒（不含仅发放重置卡或未分类公告）
+        let intel_alert = state.store.latest_reset_alert(&snap.platform, now - 48 * 3600);
 
         pools_out.push(PoolView {
             source_label: source_label(&snap.source).to_string(),
@@ -421,7 +482,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     Dashboard {
         now,
         unread_count: state.store.unread_count(),
-        intel_latest: latest_intel.into_iter().take(6).collect(),
+        intel_latest: latest_intel,
         events: state.store.list_events(None, 30),
         credits: vec![
             CreditLink { label: "Codex 重置公告 · Data: tokenusage.dev".into(), url: tokenusage::CREDIT_CODEX.into() },
@@ -481,7 +542,6 @@ pub struct PlannerView {
     pub daily_budgets: Vec<DayBudget>,
     pub events: Vec<EventItem>,
     pub windows: Vec<WindowRef>,
-    pub days_of_history: Vec<i64>,
 }
 
 pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<PlannerView, String> {
@@ -502,10 +562,16 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         (Some(m), Some(r)) => planner::eval_plan(&plan, m, r, w.remaining_percent, now),
         _ => None,
     };
-    let samples_all = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, now - 60 * 86400);
+    // 只查询当前窗口内采样（最多回溯 60 天），避免每次读取整段历史
+    let sample_since = match (w.resets_at, w.window_minutes) {
+        (Some(r), Some(m)) if m > 0 => (r - m * 60 - 120).max(now - 60 * 86400),
+        _ => now - 24 * 3600,
+    };
+    let samples_all = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, sample_since);
+    let pace_since = planner::window_sample_since(now - 24 * 3600, w.resets_at, w.window_minutes);
     let pts: Vec<SamplePoint> = samples_all
         .iter()
-        .filter(|s| s.captured_at >= now - 24 * 3600)
+        .filter(|s| s.captured_at >= pace_since)
         .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
         .collect();
     let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, plan.reserve_percent, now);
@@ -543,10 +609,7 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
     };
     let events = state
         .store
-        .list_events(Some(&snap.platform), 50)
-        .into_iter()
-        .filter(|e| e.pool_id == snap.pool_id && (e.window_kind.is_none() || e.window_kind.as_deref() == Some(w.kind.as_str())))
-        .collect();
+        .list_pool_events(&snap.platform, &snap.pool_id, Some(w.kind.as_str()), 50);
 
     Ok(PlannerView {
         now,
@@ -565,7 +628,6 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         daily_budgets,
         events,
         windows: snap.windows.iter().map(|x| WindowRef { kind: x.kind.clone(), label: x.label.clone() }).collect(),
-        days_of_history: vec![],
     })
 }
 
@@ -649,6 +711,105 @@ mod tests {
         assert!((sum - 100.0).abs() < 1e-6);
         assert_eq!(p.reserve_percent, 50.0);
         assert_eq!(p.deviation_threshold_percent, 0.0);
+    }
+
+    fn test_snapshot(platform: &str, pool_id: &str, source: &str, captured_at: i64, remaining: f64, resets_at: i64, window_minutes: i64) -> PoolSnapshot {
+        PoolSnapshot {
+            platform: platform.into(),
+            pool_id: pool_id.into(),
+            pool_label: "Test".into(),
+            plan_type: None,
+            account_hint: None,
+            windows: vec![QuotaWindow {
+                kind: "short".into(),
+                label: "5 小时额度".into(),
+                used_percent: 100.0 - remaining,
+                remaining_percent: remaining,
+                window_minutes: Some(window_minutes),
+                resets_at: Some(resets_at),
+            }],
+            reset_credits: None,
+            captured_at,
+            source: source.into(),
+            is_real: source != "manual",
+            status: "ok".into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn dashboard_pace_ignores_previous_window_samples() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        // 上一周期：3 小时前剩余 20%（已用 80%）
+        state.store.save_pool_snapshot(&test_snapshot(
+            "codex", "codex:codex", "codex-app-server", now - 3 * 3600, 20.0, now - 3 * 3600, 300,
+        ));
+        // 当前周期起点 = now - 2h（重置时间 now + 3h，窗口 5h）
+        state.store.save_pool_snapshot(&test_snapshot(
+            "codex", "codex:codex", "codex-app-server", now - 110 * 60, 80.0, now + 3 * 3600, 300,
+        ));
+        state.store.save_pool_snapshot(&test_snapshot(
+            "codex", "codex:codex", "codex-app-server", now - 10 * 60, 75.0, now + 3 * 3600, 300,
+        ));
+        let d = build_dashboard(&state);
+        let w = &d.pools[0].windows[0];
+        assert!(w.pace.sufficient_history);
+        // 仅当前窗口两点：100 分钟消耗 5pp → 3pp/h；若混入上一周期（80% → 20%）斜率会被压成 0
+        let burn = w.pace.burn_per_hour.unwrap();
+        assert!((burn - 3.0).abs() < 0.1, "burn={burn}");
+    }
+
+    #[tokio::test]
+    async fn disabling_platform_keeps_sample_history() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        state.store.save_pool_snapshot(&test_snapshot(
+            "codex", "codex:codex", "codex-app-server", now - 60, 80.0, now + 3600, 300,
+        ));
+        let mut s = Settings::default();
+        s.codex_enabled = false;
+        s.agy_mode = "off".into();
+        state.update_settings(s);
+        state.run_provider_cycle().await;
+        assert_eq!(state.store.samples("codex", "codex:codex", "short", 0).len(), 1);
+        assert!(state.store.load_pool_snapshots().is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_snapshot_skips_samples_and_keeps_capture_time() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let mut s = Settings::default();
+        s.codex_enabled = false;
+        s.agy_mode = "manual".into();
+        s.agy_manual = AgyManual {
+            short_remaining_percent: Some(70.0),
+            short_resets_at: Some(now + 3600),
+            short_window_minutes: Some(300),
+            weekly_remaining_percent: None,
+            weekly_resets_at: None,
+            weekly_window_minutes: Some(10080),
+        };
+        state.update_settings(s);
+        let mut prev = providers::agy::manual_snapshot(&state.settings().agy_manual, now - 3600).unwrap();
+        prev.captured_at = now - 3600;
+        state.store.save_pool_snapshot(&prev);
+
+        state.run_provider_cycle().await;
+        let snaps = state.store.load_pool_snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].captured_at, now - 3600, "内容未变时沿用上次采集时间");
+        assert!(state.store.samples("agy", "agy:default", "short", 0).is_empty());
+
+        // 手动内容变化后更新采集时间，仍不写入历史采样
+        let mut s2 = state.settings();
+        s2.agy_manual.short_remaining_percent = Some(60.0);
+        state.update_settings(s2);
+        state.run_provider_cycle().await;
+        let snaps2 = state.store.load_pool_snapshots();
+        assert!(snaps2[0].captured_at >= now);
+        assert!(state.store.samples("agy", "agy:default", "short", 0).is_empty());
     }
 
     #[test]

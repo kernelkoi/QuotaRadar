@@ -80,7 +80,7 @@ pub struct NotificationSettings {
     pub anomaly: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AgyManual {
     /// 短周期剩余百分比（0-100），None 表示未填写
     pub short_remaining_percent: Option<f64>,
