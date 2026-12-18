@@ -1,6 +1,27 @@
-# QuotaRadar
+<p align="center">
+  <img src="docs/brand/icon-256.png" width="112" height="112" alt="QuotaRadar 图标" />
+</p>
 
-**本地优先的 AI 额度监控与重置情报雷达** —— 一个轻量、只读、不消耗推理额度的 Windows 桌面工具（Tauri 2 + Rust + Vue 3 + TypeScript + SQLite）。
+<h1 align="center">QuotaRadar</h1>
+
+<p align="center">
+  <strong>本地优先的 AI 额度监控与重置情报雷达</strong><br />
+  轻量、只读、不消耗推理额度的 Windows 桌面工具
+</p>
+
+<p align="center">
+  <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white" />
+  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white" />
+  <img alt="Vue 3" src="https://img.shields.io/badge/Vue-3-42B883?logo=vue.js&logoColor=white" />
+  <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-000000?logo=rust&logoColor=white" />
+  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-D97757" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/overview-light.png" width="760" alt="QuotaRadar 总览界面" />
+</p>
+
+<!-- 品牌标识：图标主色 #D97757，内部图形 #FCFCFB -->
 
 它回答三个问题：
 

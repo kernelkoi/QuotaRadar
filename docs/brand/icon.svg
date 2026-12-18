@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="QuotaRadar">
+  <title>QuotaRadar</title>
+  <rect width="1024" height="1024" rx="201" fill="#D97757"/>
+  <!-- Q 圆环：右上角开口，切口与指针平行 -->
+  <path d="M788.98 319.16 A337.50 337.50 0 1 1 704.84 235.02 L633.24 306.61 A238.50 238.50 0 1 0 717.39 390.76 Z" fill="#FCFCFB"/>
+  <!-- 雷达指针与圆心 -->
+  <path d="M512 512 781.94 242.06" fill="none" stroke="#FCFCFB" stroke-width="38.5" stroke-linecap="round"/>
+  <circle cx="512" cy="512" r="60" fill="#FCFCFB"/>
+  <!-- Q 尾部：与右下圆环自然连接 -->
+  <path d="M629.38 629.38 773.63 773.63" fill="none" stroke="#FCFCFB" stroke-width="84" stroke-linecap="round"/>
+</svg>

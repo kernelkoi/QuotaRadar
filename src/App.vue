@@ -247,8 +247,12 @@ function sourceTone(pool: PoolView): string {
   <div class="app" :class="{ 'side-collapsed': sideCollapsed }">
     <aside class="sidebar">
       <div class="brand-row">
-        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4.5" /><path d="M12 12 18.2 5.8" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" />
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+          <rect width="1024" height="1024" rx="201" fill="#D97757" />
+          <path d="M788.98 319.16 A337.50 337.50 0 1 1 704.84 235.02 L633.24 306.61 A238.50 238.50 0 1 0 717.39 390.76 Z" fill="#FCFCFB" />
+          <path d="M512 512 781.94 242.06" fill="none" stroke="#FCFCFB" stroke-width="38.5" stroke-linecap="round" />
+          <circle cx="512" cy="512" r="60" fill="#FCFCFB" />
+          <path d="M629.38 629.38 773.63 773.63" fill="none" stroke="#FCFCFB" stroke-width="84" stroke-linecap="round" />
         </svg>
         <span class="brand-name">QuotaRadar</span>
         <button class="icon-btn brand-toggle" :title="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-label="sideCollapsed ? '展开侧边栏' : '收起侧边栏'" :aria-expanded="!sideCollapsed" @click="sideCollapsed = !sideCollapsed">

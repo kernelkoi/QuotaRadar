@@ -1,0 +1,10 @@
+<!-- 系统托盘图标 · 深色任务栏（透明底 · #FCFCFB） -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Q 圆环：右上角开口，切口与指针平行 -->
+  <path d="M825.43 323.02 A366.00 366.00 0 1 1 700.98 198.57 L603.09 296.46 A234.00 234.00 0 1 0 727.54 420.91 Z" fill="#FCFCFB"/>
+  <!-- 雷达指针与圆心 -->
+  <path d="M512 512 797.67 226.33" fill="none" stroke="#FCFCFB" stroke-width="72" stroke-linecap="round"/>
+  <circle cx="512" cy="512" r="92" fill="#FCFCFB"/>
+  <!-- Q 尾部：与右下圆环自然连接 -->
+  <path d="M654.84 654.84 780.70 780.70" fill="none" stroke="#FCFCFB" stroke-width="112" stroke-linecap="round"/>
+</svg>

@@ -736,7 +736,6 @@ code {
 }
 .brand-mark {
   flex: 0 0 auto;
-  color: var(--accent);
 }
 .brand-name {
   flex: 1;

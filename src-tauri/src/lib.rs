@@ -10,10 +10,22 @@ mod storage;
 
 use engine::AppState;
 use std::sync::Arc;
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Theme};
 use tauri_plugin_notification::NotificationExt;
+
+// 系统托盘图标：浅色任务栏用品牌主色 #D97757，深色任务栏用 #FCFCFB（透明底，均为 64×64）
+const TRAY_ICON_LIGHT: Image<'static> = tauri::include_image!("./icons/tray-light.png");
+const TRAY_ICON_DARK: Image<'static> = tauri::include_image!("./icons/tray-dark.png");
+
+fn tray_icon_for(theme: Theme) -> Image<'static> {
+    match theme {
+        Theme::Light => TRAY_ICON_LIGHT,
+        _ => TRAY_ICON_DARK,
+    }
+}
 
 fn show_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -81,9 +93,12 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_main(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
+    // 托盘图标跟随系统任务栏主题（浅色任务栏 → 品牌色；深色任务栏 → 浅色）
+    let system_theme = app
+        .get_webview_window("main")
+        .and_then(|w| w.theme().ok())
+        .unwrap_or(Theme::Dark);
+    builder = builder.icon(tray_icon_for(system_theme));
     builder.build(app)?;
     Ok(())
 }
@@ -105,12 +120,19 @@ pub fn run() {
             scheduler::spawn(app.handle().clone(), state);
             Ok(())
         })
-        .on_window_event(|window, event| {
+        .on_window_event(|window, event| match event {
             // 关闭窗口时隐藏到托盘，后台继续调度
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            // 系统浅色/深色切换时更新托盘图标
+            tauri::WindowEvent::ThemeChanged(theme) => {
+                if let Some(tray) = window.app_handle().tray_by_id("main-tray") {
+                    let _ = tray.set_icon(Some(tray_icon_for(*theme)));
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_dashboard,

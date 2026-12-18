@@ -630,3 +630,60 @@ git switch -c refactor/claude-desktop-ui
 - 截图：`docs/design/after/`（overview-light/dark、detail-light/dark、planner-all/pool、intel、settings 三分区与深色、940×640 最小窗口、收起侧边栏、手动/未保存状态）。
 - 数据库：`%APPDATA%\dev.quotaradar.app\quotaradar.db`（含 `-wal`）正常运行写入。
 - 未做破坏性数据验证：空数据、采集失败/过期、模拟/手动 AGY 池的真实展示未通过清空或改库触发，仅保留原有逻辑与样式路径；需要时可在设置中临时切换 AGY 模式验证后切回。
+
+
+---
+
+## 9. 品牌图标规范（Brand Icon）
+
+> 阶段：品牌图标更新 · 日期：2026-12-18  
+> 设计依据：用户提供的参考图（#D97757 圆角方形底板 + #FCFCFB 的 Q 字母与雷达指针）。旧图标（同心圆 + 渐变扫描扇面）已归档，不再作为品牌规范。
+
+### 9.1 构成与几何
+
+所有图标由 `src-tauri/icons/app-icon.svg`（1024×1024 viewBox，纯几何路径，无位图嵌入）单一源生成：
+
+| 部件 | 几何参数（1024 viewBox） | 说明 |
+| --- | --- | --- |
+| 底板 | `<rect width="1024" height="1024" rx="201">` | 圆角方形，圆角约为边长 19.6%；底板之外完全透明 |
+| Q 圆环 | 圆心 (512,512)，中线半径 288，环宽 99（外径 337.5 / 内径 238.5） | 以闭合填充路径绘制，右上角留出扫描开口 |
+| 扫描开口 | 宽 119 的平行切口，沿指针方向（-45°，右上）穿过圆环 | 切口边缘与指针平行，保持参考图的斜切效果 |
+| 雷达指针 | 圆心 → 端点 (781.94, 242.06)，线宽 38.5，圆头 | 针尖外缘半径约 401 |
+| 圆心 | 半径 60 的实心圆 | |
+| Q 尾部 | (629.38, 629.38) → (773.63, 773.63)，线宽 84，圆头 | 与右下圆环自然连接；相比参考图适当缩短、收细（参考图约 96–99 宽、尖端半径约 446，规范值 84 宽、尖端半径约 412） |
+
+### 9.2 颜色与禁用项
+
+- 主色（底板）：`#D97757`。
+- 内部图形（圆环 / 指针 / 圆心 / 尾部）：`#FCFCFB`。
+- 禁止渐变、阴影、高光、描边发光与多余底板；圆角方形之外必须透明。
+- 不得把位图或滤镜嵌入 SVG 源文件；修改图标先改 `app-icon.svg`，再重新生成位图。
+
+### 9.3 资源清单
+
+| 路径 | 用途 |
+| --- | --- |
+| `src-tauri/icons/app-icon.svg` | 主图标 SVG 矢量源文件 |
+| `src-tauri/icons/32x32.png`、`128x128.png`、`128x128@2x.png`（256）、`icon.png`（512） | 窗口图标 / 任务栏 / 打包 PNG |
+| `src-tauri/icons/icon.ico` | Windows 可执行文件图标，内含 16 / 24 / 32 / 48 / 64 / 256 尺寸 |
+| `src-tauri/icons/Square44x44Logo.png`、`Square150x150Logo.png`、`StoreLogo.png` | Microsoft Store 徽标 |
+| `src-tauri/icons/tray-light.svg` / `tray-dark.svg` | 系统托盘字形矢量源（透明底，笔画针对 16–24px 加粗） |
+| `src-tauri/icons/tray-light.png` / `tray-dark.png` | 64×64 托盘图标（浅色任务栏用 `#D97757`，深色任务栏用 `#FCFCFB`） |
+| `public/icon.svg`、`docs/brand/icon.svg`、`docs/brand/icon-256.png` | 网页 favicon、文档与 README 品牌标识 |
+| `docs/brand/legacy/icons/` | 旧图标完整备份（恢复时复制回 `src-tauri/icons/` 即可） |
+
+### 9.4 托盘主题适配
+
+- 系统托盘不再复用窗口默认图标，而是按任务栏主题分别加载 `tray-light.png`（浅色任务栏 → 品牌主色 `#D97757` 字形）或 `tray-dark.png`（深色任务栏 → `#FCFCFB` 字形），均为透明底的 Q 字形（无底板）。
+- 启动时由主窗口 `theme()` 读取系统主题；运行中监听 `WindowEvent::ThemeChanged`，系统切换浅色/深色时调用 `TrayIcon::set_icon` 即时更新。
+- 应用内主题（浅色/深色）与系统任务栏主题相互独立，托盘只跟随系统任务栏主题。
+
+### 9.5 应用内与文档标识
+
+- 侧边栏品牌标识（`src/App.vue` 的 `.brand-mark`）使用与主图标一致的 1024 viewBox 内联 SVG。
+- README 顶部使用 `docs/brand/icon-256.png` 作为品牌标识；`index.html` 通过 `public/icon.svg` 提供 favicon。
+
+### 9.6 生成与验收
+
+- 生成位图的方法：`pnpm tauri icon src-tauri/icons/app-icon.svg -o <临时目录>`（仅取桌面端所需 PNG/ICO），托盘图标用 `-p 64` 渲染。
+- 需在 16、24、32、48、64、128、256 像素下逐一看实际渲染：环、右上开口、指针与尾部可分辨，圆角外透明。
