@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import type { MultiSeries } from '../types';
+import { computed, ref } from 'vue';
+import type { CurvePoint, MultiSeries } from '../types';
 import { fmtShortDateTime, fmtDateTime, fmtPct } from '../format';
 import { useChartWidth } from './chartWidth';
 
@@ -10,32 +10,105 @@ const props = defineProps<{
 }>();
 
 const H = 300;
-const PAD = { l: 40, r: 18, t: 16, b: 28 };
+const PAD = { l: 44, r: 18, t: 16, b: 28 };
 const { wrap, width: W } = useChartWidth(980);
 const plotW = computed(() => Math.max(120, W.value - PAD.l - PAD.r));
 const plotH = H - PAD.t - PAD.b;
 
+// 默认「最近」：聚焦有数据的时段；可切「全周期」
+const fullView = ref(false);
+
 const starts = computed(() => props.series.map((s) => s.windowStart).filter((v): v is number => v !== null));
 const ends = computed(() => props.series.map((s) => s.resetsAt).filter((v): v is number => v !== null));
-const t0 = computed(() => (starts.value.length ? Math.min(...starts.value) : null));
-const t1 = computed(() => (ends.value.length ? Math.max(...ends.value) : null));
-const hasWindow = computed(() => t0.value !== null && t1.value !== null && t1.value > t0.value);
+const minStart = computed(() => (starts.value.length ? Math.min(...starts.value) : null));
+const maxEnd = computed(() => (ends.value.length ? Math.max(...ends.value) : null));
+const hasWindow = computed(
+  () => minStart.value !== null && maxEnd.value !== null && (maxEnd.value as number) > (minStart.value as number)
+);
+
+// 计划剩余在任意时刻的值（线性插值）
+function planAtOf(curve: CurvePoint[], ts: number): number | null {
+  if (!curve.length) return null;
+  const c = curve.slice().sort((a, b) => a.ts - b.ts);
+  if (ts <= c[0].ts) return c[0].plan_remaining;
+  if (ts >= c[c.length - 1].ts) return c[c.length - 1].plan_remaining;
+  let lo = 0;
+  let hi = c.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (c[mid].ts <= ts) lo = mid;
+    else hi = mid;
+  }
+  const p0 = c[lo];
+  const p1 = c[hi];
+  const t = (ts - p0.ts) / (p1.ts - p0.ts || 1);
+  return p0.plan_remaining + (p1.plan_remaining - p0.plan_remaining) * t;
+}
+
+// 时间域
+const domain = computed<{ a: number; b: number }>(() => {
+  if (!hasWindow.value) return { a: 0, b: 1 };
+  const ms = minStart.value as number;
+  const me = maxEnd.value as number;
+  if (fullView.value) return { a: ms, b: me };
+  let first = Infinity;
+  for (const s of props.series) {
+    for (const p of s.samples) {
+      if (p.captured_at >= ms - 5 && p.captured_at <= me + 5 && p.captured_at < first) first = p.captured_at;
+    }
+  }
+  let a = Number.isFinite(first) ? first : ms;
+  let b = Math.min(props.now, me);
+  if (b <= a) b = Math.min(me, a + 3600);
+  if (b <= a) return { a: ms, b: me };
+  const pad = (b - a) * 0.02;
+  a = Math.max(ms, a - pad);
+  return { a, b };
+});
+
+// Y 轴
+const yRange = computed<{ min: number; max: number }>(() => {
+  if (fullView.value || !hasWindow.value) return { min: 0, max: 100 };
+  const { a, b } = domain.value;
+  const vals: number[] = [];
+  for (const s of props.series) {
+    for (const p of s.samples) {
+      if (p.captured_at >= a - 5 && p.captured_at <= b + 5) vals.push(p.remaining_percent);
+    }
+    const pa = planAtOf(s.curve, a);
+    const pb = planAtOf(s.curve, b);
+    if (pa !== null) vals.push(pa);
+    if (pb !== null) vals.push(pb);
+  }
+  if (!vals.length) return { min: 0, max: 100 };
+  let mn = Math.min(...vals);
+  let mx = Math.max(...vals);
+  const minSpan = 8;
+  if (mx - mn < minSpan) {
+    const c = (mn + mx) / 2;
+    mn = c - minSpan / 2;
+    mx = c + minSpan / 2;
+  }
+  const pad = (mx - mn) * 0.15;
+  return { min: Math.max(0, mn - pad), max: Math.min(100, mx + pad) };
+});
 
 function x(ts: number): number {
-  const a = t0.value ?? 0;
-  const b = t1.value ?? 1;
+  const { a, b } = domain.value;
   const span = b - a || 1;
   return PAD.l + Math.max(0, Math.min(1, (ts - a) / span)) * plotW.value;
 }
 function y(v: number): number {
-  return PAD.t + (1 - Math.max(0, Math.min(100, v)) / 100) * plotH;
+  const { min, max } = yRange.value;
+  const span = max - min || 1;
+  const f = (Math.max(min, Math.min(max, v)) - min) / span;
+  return PAD.t + (1 - f) * plotH;
 }
 
 const xTicks = computed(() => {
   if (!hasWindow.value) return [];
+  const { a, b } = domain.value;
   const n = 5;
-  const a = t0.value!;
-  const b = t1.value!;
   const out: { px: number; label: string; anchor: string }[] = [];
   for (let i = 0; i <= n; i++) {
     const ts = a + ((b - a) * i) / n;
@@ -48,7 +121,24 @@ const xTicks = computed(() => {
   return out;
 });
 
-const yTicks = [0, 25, 50, 75, 100];
+function niceTicks(min: number, max: number, target = 4): number[] {
+  const span = max - min;
+  if (span <= 0) return [Math.round(min)];
+  const raw = span / target;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  let step: number;
+  if (norm < 1.5) step = 1 * mag;
+  else if (norm < 3) step = 2 * mag;
+  else if (norm < 7) step = 5 * mag;
+  else step = 10 * mag;
+  const out: number[] = [];
+  for (let v = Math.ceil(min / step) * step; v <= max + 1e-9; v += step) out.push(Math.round(v * 100) / 100);
+  return out;
+}
+const yTicks = computed(() =>
+  fullView.value || !hasWindow.value ? [0, 25, 50, 75, 100] : niceTicks(yRange.value.min, yRange.value.max, 4)
+);
 
 const reserveMin = computed(() => {
   const vals = props.series.map((s) => s.reserve).filter((v) => v > 0);
@@ -58,6 +148,7 @@ const reserveMax = computed(() => {
   const vals = props.series.map((s) => s.reserve).filter((v) => v > 0);
   return vals.length ? Math.max(...vals) : 0;
 });
+const reserveVisible = computed(() => hasWindow.value && reserveMin.value > 0 && reserveMin.value > yRange.value.min + 0.001);
 
 const MAX_MARKERS = 8;
 type MarkerPoint = { x: number; y: number; at: number; remaining: number; key: number };
@@ -76,10 +167,10 @@ function pickMarkers(pts: MarkerPoint[]): MarkerPoint[] {
 }
 
 const built = computed(() => {
-  const a = t0.value ?? 0;
-  const b = t1.value ?? 1;
+  const { a, b } = domain.value;
   return props.series.map((s) => {
     const planPath = s.curve
+      .filter((p) => p.ts >= a - 5 && p.ts <= b + 5)
       .map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.ts).toFixed(1)},${y(p.plan_remaining).toFixed(1)}`)
       .join(' ');
     const pts: MarkerPoint[] = s.samples
@@ -93,9 +184,15 @@ const built = computed(() => {
 });
 
 const nowX = computed(() => (hasWindow.value ? x(props.now) : null));
-const nowInRange = computed(
-  () => hasWindow.value && props.now >= (t0.value as number) && props.now <= (t1.value as number)
-);
+const nowInRange = computed(() => {
+  if (!hasWindow.value) return false;
+  const { a, b } = domain.value;
+  return props.now >= a && props.now <= b;
+});
+
+function tickLabel(v: number): string {
+  return (v % 1 === 0 ? String(v) : v.toFixed(1)) + '%';
+}
 </script>
 
 <template>
@@ -104,14 +201,14 @@ const nowInRange = computed(
       <!-- 网格 -->
       <g v-for="v in yTicks" :key="v">
         <line :x1="PAD.l" :x2="W - PAD.r" :y1="y(v)" :y2="y(v)" stroke="var(--border)" stroke-width="1" />
-        <text :x="PAD.l - 7" :y="y(v) + 3.5" text-anchor="end" font-size="11" fill="var(--text3)">{{ v }}%</text>
+        <text :x="PAD.l - 7" :y="y(v) + 3.5" text-anchor="end" font-size="11" fill="var(--text3)">{{ tickLabel(v) }}</text>
       </g>
 
       <template v-if="hasWindow">
         <!-- 应急储备区（取各池最小值） -->
-        <template v-if="reserveMin > 0">
-          <rect :x="PAD.l" :y="y(reserveMin)" :width="plotW" :height="Math.max(0, y(0) - y(reserveMin))" fill="var(--border)" />
-          <text :x="PAD.l + 6" :y="y(0) - 4" font-size="10.5" fill="var(--text3)">
+        <template v-if="reserveVisible">
+          <rect :x="PAD.l" :y="y(reserveMin)" :width="plotW" :height="Math.max(0, PAD.t + plotH - y(reserveMin))" fill="var(--border)" />
+          <text :x="PAD.l + 6" :y="y(reserveMin) - 5" font-size="10.5" fill="var(--text3)">
             应急储备 {{ reserveMin === reserveMax ? reserveMin : `${reserveMin}–${reserveMax}` }}%
           </text>
         </template>
@@ -119,21 +216,21 @@ const nowInRange = computed(
         <!-- x 轴刻度 -->
         <text v-for="(t, i) in xTicks" :key="i" :x="t.px" :y="H - 8" :text-anchor="t.anchor" font-size="11" fill="var(--text3)">{{ t.label }}</text>
 
-        <!-- 各池计划曲线（虚线） -->
+        <!-- 各池计划曲线（虚线，弱化） -->
         <path
           v-for="s in built"
           :key="`plan-${s.id}`"
           :d="s.planPath"
           fill="none"
           :stroke="s.color"
-          stroke-width="1.4"
+          stroke-width="1.3"
           stroke-dasharray="5 4"
-          opacity="0.65"
+          opacity="0.5"
         />
 
-        <!-- 各池实际曲线（实线 + 标记） -->
+        <!-- 各池实际曲线（实线 + 标记，强化） -->
         <g v-for="s in built" :key="`actual-${s.id}`">
-          <path v-if="s.actualPath" :d="s.actualPath" fill="none" :stroke="s.color" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+          <path v-if="s.actualPath" :d="s.actualPath" fill="none" :stroke="s.color" stroke-width="2.25" stroke-linejoin="round" stroke-linecap="round" />
           <circle
             v-for="p in s.markers"
             :key="p.key"
@@ -163,8 +260,15 @@ const nowInRange = computed(
       <span v-for="s in series" :key="s.id" class="legend-item">
         <span class="swatch" :style="{ background: s.color }"></span>{{ s.label }}
       </span>
-      <span class="legend-item legend-note">同一颜色：实线 + 标记 = 实际剩余，虚线 = 计划剩余</span>
-      <span v-if="hasWindow" class="legend-item legend-note">时间范围：{{ fmtDateTime(t0) }} → {{ fmtDateTime(t1) }}</span>
+      <span class="legend-item legend-note">实线+标记=实际剩余，虚线=计划剩余</span>
+      <span v-if="hasWindow && !fullView && reserveMin > 0 && !reserveVisible" class="legend-item legend-note">
+        应急储备 {{ reserveMin }}% 在视野下方，可切「全周期」查看
+      </span>
+      <span class="spacer"></span>
+      <span v-if="hasWindow" class="chart-mode">
+        <button :class="{ on: !fullView }" @click="fullView = false">最近</button>
+        <button :class="{ on: fullView }" @click="fullView = true">全周期</button>
+      </span>
     </div>
   </div>
 </template>

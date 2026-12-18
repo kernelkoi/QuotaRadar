@@ -480,6 +480,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             :window-start="windowStart"
             :resets-at="view.window.resets_at"
             :reserve="view.plan.reserve_percent"
+            :threshold="view.plan.deviation_threshold_percent"
           />
         </section>
 

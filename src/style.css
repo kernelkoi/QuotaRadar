@@ -1236,6 +1236,40 @@ code {
   border: 1px solid var(--reserve-line);
   background: var(--reserve-block);
 }
+.swatch.band {
+  height: 8px;
+  border-radius: 2px;
+  background: var(--tint-ok);
+}
+.chart-legend .spacer {
+  flex: 1 1 auto;
+}
+.chart-mode {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--field);
+}
+.chart-mode button {
+  border: 0;
+  background: none;
+  color: var(--text3);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.chart-mode button:hover {
+  color: var(--text);
+}
+.chart-mode button.on {
+  background: var(--primary);
+  color: var(--on-primary);
+}
 
 /* ---------- 额度详情 ---------- */
 
