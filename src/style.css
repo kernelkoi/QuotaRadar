@@ -1114,6 +1114,7 @@ code {
   color: var(--text3);
 }
 .window .progress {
+  margin-top: 6px;
   margin-bottom: 14px;
 }
 .w-meta {
@@ -1196,6 +1197,20 @@ code {
   background: var(--text2);
   box-shadow: 0 0 0 2px var(--bg);
   transform: translate(-50%, -50%);
+}
+.progress .plan-chip {
+  position: absolute;
+  bottom: calc(100% + 2px);
+  transform: translateX(-50%);
+  font-size: 10px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text3);
+  background: var(--bg);
+  padding: 2px 4px;
+  border-radius: 4px;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .legend {

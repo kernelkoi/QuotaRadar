@@ -132,6 +132,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
               :plan="barPlan(wv)"
               :reserve="0"
               :tone="barTone(wv)"
+              plan-label
             />
 
             <span class="w-meta">
