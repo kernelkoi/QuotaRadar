@@ -48,6 +48,10 @@
 - **异常检测**：识别正常重置、疑似提前重置、部分额度恢复、重置时间变化、规则变化与账户切换；恢复类异常需约 15 秒后的二次采样确认，避免接口抖动误报。
 - **安静克制的界面**：中文字体、暖色浅色（默认）/ 深色主题（右上角一键即时切换）、托盘常驻后台调度、自绘 SVG 图表、无 UI 框架与路由库。
 
+## 下载
+
+在 [Releases](https://github.com/kernelkoi/QuotaRadar/releases) 下载最新的 Windows 安装包（`QuotaRadar_*_x64-setup.exe` 或 `.msi`）。安装包未做代码签名，首次运行若出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」。真实采集需本机已安装并登录 `codex` / `agy` CLI，否则可在设置中使用手动或模拟模式。
+
 ## 快速开始
 
 环境要求：Windows 11、Node.js ≥ 20 + pnpm、Rust（MSVC 工具链）、WebView2 Runtime、已登录的 Codex CLI（`codex` 在 PATH 中）。

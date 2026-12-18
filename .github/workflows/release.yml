@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 9
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build and publish
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'QuotaRadar ${{ github.ref_name }}'
+          releaseBody: |-
+            Windows 安装包（x64）：下载 `QuotaRadar_*_x64-setup.exe`（NSIS）或 `QuotaRadar_*_x64_en-US.msi` 安装即可。
+
+            - 安装包未做代码签名，首次运行若出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」。
+            - 真实额度采集需本机已安装并登录 `codex` / `agy` CLI；否则可在设置中使用手动或模拟模式。
+            - 目前仅提供 Windows 版本。
+          releaseDraft: false
+          prerelease: false
+          uploadUpdaterJson: false
+          args: --bundles nsis,msi
