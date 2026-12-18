@@ -88,20 +88,20 @@ const nowInRange = computed(
       <!-- 网格 -->
       <g v-for="v in yTicks" :key="v">
         <line :x1="PAD.l" :x2="W - PAD.r" :y1="y(v)" :y2="y(v)" stroke="var(--border)" stroke-width="1" />
-        <text :x="PAD.l - 7" :y="y(v) + 3.5" text-anchor="end" font-size="10.5" fill="var(--muted)">{{ v }}%</text>
+        <text :x="PAD.l - 7" :y="y(v) + 3.5" text-anchor="end" font-size="11" fill="var(--text3)">{{ v }}%</text>
       </g>
 
       <template v-if="hasWindow">
         <!-- 应急储备区（取各池最小值） -->
         <template v-if="reserveMin > 0">
-          <rect :x="PAD.l" :y="y(reserveMin)" :width="plotW" :height="Math.max(0, y(0) - y(reserveMin))" fill="var(--warn)" opacity="0.07" />
-          <text :x="PAD.l + 6" :y="y(0) - 4" font-size="10" fill="var(--muted)">
+          <rect :x="PAD.l" :y="y(reserveMin)" :width="plotW" :height="Math.max(0, y(0) - y(reserveMin))" fill="var(--border)" />
+          <text :x="PAD.l + 6" :y="y(0) - 4" font-size="10.5" fill="var(--text3)">
             应急储备 {{ reserveMin === reserveMax ? reserveMin : `${reserveMin}–${reserveMax}` }}%
           </text>
         </template>
 
         <!-- x 轴刻度 -->
-        <text v-for="(t, i) in xTicks" :key="i" :x="t.px" :y="H - 8" :text-anchor="t.anchor" font-size="10.5" fill="var(--muted)">{{ t.label }}</text>
+        <text v-for="(t, i) in xTicks" :key="i" :x="t.px" :y="H - 8" :text-anchor="t.anchor" font-size="11" fill="var(--text3)">{{ t.label }}</text>
 
         <!-- 各池计划曲线（虚线） -->
         <path
@@ -112,12 +112,12 @@ const nowInRange = computed(
           :stroke="s.color"
           stroke-width="1.4"
           stroke-dasharray="5 4"
-          opacity="0.7"
+          opacity="0.65"
         />
 
         <!-- 各池实际曲线（实线 + 标记） -->
         <g v-for="s in built" :key="`actual-${s.id}`">
-          <path v-if="s.actualPath" :d="s.actualPath" fill="none" :stroke="s.color" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" />
+          <path v-if="s.actualPath" :d="s.actualPath" fill="none" :stroke="s.color" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
           <template v-for="p in s.pts" :key="p.key">
             <circle v-if="s.marker === 'circle'" :cx="p.x" :cy="p.y" r="3" :fill="s.color">
               <title>{{ s.label }} · {{ fmtDateTime(p.at) }} · 剩余 {{ fmtPct(p.remaining, 1) }}</title>
@@ -133,21 +133,21 @@ const nowInRange = computed(
 
         <!-- 当前时间标记 -->
         <template v-if="nowX !== null && nowInRange">
-          <line :x1="nowX" :x2="nowX" :y1="PAD.t - 4" :y2="PAD.t + plotH" stroke="var(--accent)" stroke-width="1" stroke-dasharray="2 3" />
-          <rect :x="Math.min(nowX + 4, W - PAD.r - 44)" :y="PAD.t - 6" width="40" height="15" rx="4" fill="var(--accent)" />
-          <text :x="Math.min(nowX + 24, W - PAD.r - 24)" :y="PAD.t + 5" text-anchor="middle" font-size="10" fill="#fff">现在</text>
+          <line :x1="nowX" :x2="nowX" :y1="PAD.t - 4" :y2="PAD.t + plotH" stroke="var(--text2)" stroke-width="1" stroke-dasharray="2 3" />
+          <rect :x="Math.min(nowX + 4, W - PAD.r - 40)" :y="PAD.t - 7" width="36" height="16" rx="4" fill="var(--text)" />
+          <text :x="Math.min(nowX + 22, W - PAD.r - 22)" :y="PAD.t + 4.5" text-anchor="middle" font-size="10" fill="var(--bg)">现在</text>
         </template>
       </template>
-      <text v-else :x="W / 2" :y="H / 2" text-anchor="middle" font-size="12" fill="var(--muted)">
+      <text v-else :x="W / 2" :y="H / 2" text-anchor="middle" font-size="12" fill="var(--text3)">
         所选额度池缺少重置时间，无法绘制计划曲线
       </text>
     </svg>
-    <div class="progress-legend">
+    <div class="legend chart-legend">
       <span v-for="s in series" :key="s.id" class="legend-item">
-        <span class="legend-swatch" :style="{ background: s.color }"></span>{{ s.label }}
+        <span class="swatch" :style="{ background: s.color }"></span>{{ s.label }}
       </span>
-      <span class="legend-item muted">同一颜色：实线 + 标记 = 实际剩余，虚线 = 计划剩余</span>
-      <span class="legend-item" v-if="hasWindow">时间范围：{{ fmtDateTime(t0) }} → {{ fmtDateTime(t1) }}</span>
+      <span class="legend-item legend-note">同一颜色：实线 + 标记 = 实际剩余，虚线 = 计划剩余</span>
+      <span v-if="hasWindow" class="legend-item legend-note">时间范围：{{ fmtDateTime(t0) }} → {{ fmtDateTime(t1) }}</span>
     </div>
   </div>
 </template>

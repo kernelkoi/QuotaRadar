@@ -17,7 +17,7 @@ export function fmtShortDateTime(ts: number | null | undefined): string {
 export function fmtClock(ts: number | null | undefined): string {
   if (!ts) return '—';
   const d = new Date(ts * 1000);
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export function fmtDuration(sec: number | null | undefined): string {

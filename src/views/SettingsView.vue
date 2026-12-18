@@ -7,6 +7,12 @@ import { toLocalInput, fromLocalInput, clamp, fmtShortDateTime } from '../format
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
 const emit = defineEmits<{ (e: 'refresh'): void }>();
 
+const section = ref<'collect' | 'plans' | 'notify'>('collect');
+watch(section, () => {
+  const el = document.querySelector('.content');
+  if (el) el.scrollTop = 0;
+});
+
 function defaultPlan(): PlanConfig {
   return {
     mode: 'front_loaded',
@@ -195,224 +201,249 @@ async function togglePoolBoost(id: string) {
   const plan = planOf(id);
   plan.temp_boost = !plan.temp_boost;
 }
+
+function providerLabel(p: string) {
+  return p === 'codex' ? 'Codex' : 'Antigravity';
+}
+function providerStateText(s: string) {
+  return s === 'ok' ? '正常' : s === 'error' ? '采集失败' : s === 'disabled' ? '已关闭' : s === 'unconfigured' ? '未配置' : s;
+}
+function providerDot(s: string) {
+  return s === 'ok' ? 'ok' : s === 'error' ? 'err' : s === 'disabled' ? '' : 'warn';
+}
 </script>
 
 <template>
-  <div>
-    <div class="settings-grid">
-      <!-- 左列 -->
-      <div>
-        <!-- 数据采集 -->
-        <div class="card">
-          <div class="card-head">
-            <div class="card-title">数据采集</div>
-            <button class="btn btn-sm" @click="emit('refresh')">立即刷新</button>
-          </div>
-          <div class="form-row">
-            <div>
-              <div class="label">启用 OpenAI GPT / Codex 真实采集</div>
-              <div class="desc">通过官方 <code>codex app-server</code> 的只读接口 <code>account/rateLimits/read</code> 读取；不读取凭证、不发推理请求、不兑换重置卡。</div>
-            </div>
-            <button class="switch" :class="{ on: local.codex_enabled }" role="switch" :aria-checked="local.codex_enabled" aria-label="启用 OpenAI GPT / Codex 真实采集" @click="local.codex_enabled = !local.codex_enabled"></button>
-          </div>
-          <div class="form-row">
-            <div>
-              <div class="label">额度采集间隔</div>
-              <div class="desc">日常监控默认 5 分钟；检测到异常恢复时会 15 秒后二次采样确认。</div>
-            </div>
-            <div class="row">
-              <input class="input sm" type="number" min="1" max="240" aria-label="额度采集间隔（分钟）" v-model.number="local.refresh_provider_minutes" />
-              <span class="small muted">分钟</span>
-            </div>
-          </div>
-          <div class="small muted" v-for="rt in dashboard.runtime.providers" :key="rt.platform">
-            {{ rt.platform === 'codex' ? 'Codex' : 'Antigravity' }} 状态：{{ rt.state === 'ok' ? '正常' : rt.state === 'error' ? '采集失败' : rt.state === 'disabled' ? '已关闭' : rt.state === 'unconfigured' ? '未配置' : rt.state }}
-            <template v-if="rt.last_success_at"> · 最近成功 {{ fmtShortDateTime(rt.last_success_at) }}</template>
-            <template v-if="rt.message"> · {{ rt.message }}</template>
-          </div>
-        </div>
+  <div class="settings-view">
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="设置分组">
+        <button class="settings-nav-item" :class="{ active: section === 'collect' }" :aria-current="section === 'collect' ? 'page' : undefined" @click="section = 'collect'">数据采集</button>
+        <button class="settings-nav-item" :class="{ active: section === 'plans' }" :aria-current="section === 'plans' ? 'page' : undefined" @click="section = 'plans'">额度策略</button>
+        <button class="settings-nav-item" :class="{ active: section === 'notify' }" :aria-current="section === 'notify' ? 'page' : undefined" @click="section = 'notify'">通知</button>
+      </nav>
 
-        <!-- Antigravity -->
-        <div class="card">
-          <div class="card-head"><div class="card-title">Antigravity（AGY）数据来源</div></div>
-          <div class="radio-cards">
-            <button class="radio-card" :class="{ on: local.agy_mode === 'cli' }" :aria-pressed="local.agy_mode === 'cli'" @click="local.agy_mode = 'cli'">
-              <div class="t">官方 CLI 采集（推荐）</div>
-              <div class="d">调用已登录的 agy 只读命令 usage --json，界面标记“真实采集”</div>
-            </button>
-            <button class="radio-card" :class="{ on: local.agy_mode === 'manual' }" :aria-pressed="local.agy_mode === 'manual'" @click="local.agy_mode = 'manual'">
-              <div class="t">手动输入</div>
-              <div class="d">自行填写剩余额度，界面会标记“手动输入”</div>
-            </button>
-            <button class="radio-card" :class="{ on: local.agy_mode === 'mock' }" :aria-pressed="local.agy_mode === 'mock'" @click="local.agy_mode = 'mock'">
-              <div class="t">模拟数据</div>
-              <div class="d">仅用于体验规划流程，会明确标记“模拟数据”</div>
-            </button>
-            <button class="radio-card" :class="{ on: local.agy_mode === 'off' }" :aria-pressed="local.agy_mode === 'off'" @click="local.agy_mode = 'off'">
-              <div class="t">关闭</div>
-              <div class="d">不显示 Antigravity 卡片</div>
-            </button>
-          </div>
-          <div class="note-box" style="margin: 10px 0 0">
-            出于安全考虑，QuotaRadar 不读取 Antigravity 的本地登录凭证 / keyring，也不调用其内部接口。官方 CLI 采集只调用 agy 自带的只读 <code>usage --json</code> 命令（需 agy ≥ 1.5.22 并已登录）。
-          </div>
-          <div v-if="local.agy_mode === 'cli'" class="small muted" style="margin-top: 10px">
-            自动查找 PATH 中的 <code>agy</code> 或 <code>%LOCALAPPDATA%\magpie-agy-cli\agy.exe</code>（可用环境变量 <code>ANTIGRAVITY_CLI_PATH</code> 指定）。返回的每个模型组（Gemini Models、Claude and GPT models）作为独立额度池，各自包含 5 小时与周额度；满额窗口可能没有重置时间。
-          </div>
+      <div class="settings-body">
+        <template v-if="section === 'collect'">
+          <!-- 数据采集 -->
+          <section class="settings-section first">
+            <div class="section-head">
+              <span class="section-title">数据采集</span>
+              <button class="btn sm" @click="emit('refresh')">立即刷新</button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">启用 OpenAI GPT / Codex 真实采集</div>
+                <div class="row-desc">通过官方 <code>codex app-server</code> 的只读接口 <code>account/rateLimits/read</code> 读取；不读取凭证、不发推理请求、不兑换重置卡。</div>
+              </div>
+              <button class="switch" :class="{ on: local.codex_enabled }" role="switch" :aria-checked="local.codex_enabled" aria-label="启用 OpenAI GPT / Codex 真实采集" @click="local.codex_enabled = !local.codex_enabled"></button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">额度采集间隔</div>
+                <div class="row-desc">日常监控默认 5 分钟；检测到异常恢复时会 15 秒后二次采样确认。</div>
+              </div>
+              <div class="inline-control">
+                <input class="input num" type="number" min="1" max="240" aria-label="额度采集间隔（分钟）" v-model.number="local.refresh_provider_minutes" />
+                <span class="unit">分钟</span>
+              </div>
+            </div>
+            <div v-for="rt in dashboard.runtime.providers" :key="rt.platform" class="provider-status">
+              <span class="dot" :class="providerDot(rt.state)"></span>
+              <span>{{ providerLabel(rt.platform) }} 状态：{{ providerStateText(rt.state) }}<template v-if="rt.last_success_at"> · 最近成功 {{ fmtShortDateTime(rt.last_success_at) }}</template><template v-if="rt.message"> · {{ rt.message }}</template></span>
+            </div>
+          </section>
 
-          <template v-if="local.agy_mode === 'manual'">
-            <div class="section" style="margin-top: 12px">
-              <h4>短周期（默认 5 小时）</h4>
-              <div class="row wrap">
-                <div class="field">
-                  <label>剩余额度 (%)</label>
-                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 70" aria-label="短周期剩余额度（%）" v-model.number="local.agy_manual.short_remaining_percent" />
-                </div>
-                <div class="field">
-                  <label>窗口时长（分钟）</label>
-                  <input class="input sm" type="number" min="1" aria-label="短周期窗口时长（分钟）" v-model.number="local.agy_manual.short_window_minutes" />
-                </div>
-                <div class="field" style="flex: 1; min-width: 190px">
-                  <label>重置时间</label>
-                  <input class="input" type="datetime-local" aria-label="短周期重置时间" :value="toLocalInput(local.agy_manual.short_resets_at)" @input="local.agy_manual.short_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
-                </div>
-                <button class="btn btn-sm" @click="fillAgyNow('short')">设为现在 + 1 周期</button>
-              </div>
+          <!-- Antigravity -->
+          <section class="settings-section">
+            <div class="section-head">
+              <span class="section-title">Antigravity（AGY）数据来源</span>
             </div>
-            <div class="section">
-              <h4>周额度（默认 7 天）</h4>
-              <div class="row wrap">
-                <div class="field">
-                  <label>剩余额度 (%)</label>
-                  <input class="input sm" style="width: 90px" type="number" min="0" max="100" placeholder="如 40" aria-label="周额度剩余（%）" v-model.number="local.agy_manual.weekly_remaining_percent" />
-                </div>
-                <div class="field">
-                  <label>窗口时长（分钟）</label>
-                  <input class="input sm" type="number" min="1" aria-label="周额度窗口时长（分钟）" v-model.number="local.agy_manual.weekly_window_minutes" />
-                </div>
-                <div class="field" style="flex: 1; min-width: 190px">
-                  <label>重置时间</label>
-                  <input class="input" type="datetime-local" aria-label="周额度重置时间" :value="toLocalInput(local.agy_manual.weekly_resets_at)" @input="local.agy_manual.weekly_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
-                </div>
-                <button class="btn btn-sm" @click="fillAgyNow('weekly')">设为现在 + 1 周期</button>
-              </div>
+            <div class="choice-grid">
+              <button class="choice" :class="{ on: local.agy_mode === 'cli' }" :aria-pressed="local.agy_mode === 'cli'" @click="local.agy_mode = 'cli'">
+                <span class="choice-title">官方 CLI 采集（推荐）</span>
+                <span class="choice-desc">调用已登录的 agy 只读命令 usage --json，界面标记“真实采集”</span>
+              </button>
+              <button class="choice" :class="{ on: local.agy_mode === 'manual' }" :aria-pressed="local.agy_mode === 'manual'" @click="local.agy_mode = 'manual'">
+                <span class="choice-title">手动输入</span>
+                <span class="choice-desc">自行填写剩余额度，界面会标记“手动输入”</span>
+              </button>
+              <button class="choice" :class="{ on: local.agy_mode === 'mock' }" :aria-pressed="local.agy_mode === 'mock'" @click="local.agy_mode = 'mock'">
+                <span class="choice-title">模拟数据</span>
+                <span class="choice-desc">仅用于体验规划流程，会明确标记“模拟数据”</span>
+              </button>
+              <button class="choice" :class="{ on: local.agy_mode === 'off' }" :aria-pressed="local.agy_mode === 'off'" @click="local.agy_mode = 'off'">
+                <span class="choice-title">关闭</span>
+                <span class="choice-desc">不显示 Antigravity 卡片</span>
+              </button>
             </div>
-            <div class="small muted">保存后立即按手动数据计算计划；若重置时间已过，卡片会标记“手动数据已过期”而不是当作额度耗尽。</div>
-          </template>
-          <div v-else-if="local.agy_mode === 'mock'" class="small muted" style="margin-top: 10px">
-            模拟数据随真实时间推进（短周期 5 小时 / 周额度 7 天），卡片与规划页均会显示“模拟数据”标记。
-          </div>
-        </div>
+            <div class="note-inline">
+              出于安全考虑，QuotaRadar 不读取 Antigravity 的本地登录凭证 / keyring，也不调用其内部接口。官方 CLI 采集只调用 agy 自带的只读 <code>usage --json</code> 命令（需 agy ≥ 1.5.22 并已登录）。
+            </div>
+            <div v-if="local.agy_mode === 'cli'" class="note-text" style="margin-top: 10px">
+              自动查找 PATH 中的 <code>agy</code> 或 <code>%LOCALAPPDATA%\magpie-agy-cli\agy.exe</code>（可用环境变量 <code>ANTIGRAVITY_CLI_PATH</code> 指定）。返回的每个模型组（Gemini Models、Claude and GPT models）作为独立额度池，各自包含 5 小时与周额度；满额窗口可能没有重置时间。
+            </div>
 
-        <!-- 情报源 -->
-        <div class="card">
-          <div class="card-head"><div class="card-title">重置情报数据源</div></div>
-          <div class="form-row">
-            <div>
-              <div class="label">tokenusage.dev 公开 JSON API</div>
-              <div class="desc">官方账号重置公告的第三方监测记录（Codex / Antigravity）。只读、无需密钥；展示时保留来源署名链接。</div>
-            </div>
-            <button class="switch" :class="{ on: local.tokenusage_enabled }" role="switch" :aria-checked="local.tokenusage_enabled" aria-label="启用 tokenusage.dev 情报源" @click="local.tokenusage_enabled = !local.tokenusage_enabled"></button>
-          </div>
-          <div class="form-row">
-            <div>
-              <div class="label">情报检查间隔</div>
-              <div class="desc">默认 5 分钟；低于 5 分钟会按 5 分钟处理，以遵守数据源访问频率限制。</div>
-            </div>
-            <div class="row">
-              <input class="input sm" type="number" min="5" max="240" aria-label="情报检查间隔（分钟）" v-model.number="local.refresh_intel_minutes" />
-              <span class="small muted">分钟</span>
-            </div>
-          </div>
-          <div class="small muted">
-            最近检查：{{ fmtShortDateTime(dashboard.runtime.intel_last_poll_at) }}
-            <template v-if="dashboard.runtime.intel_error"> · <span style="color: var(--bad)">{{ dashboard.runtime.intel_error }}</span></template>
-          </div>
-        </div>
-      </div>
-
-      <!-- 右列 -->
-      <div>
-        <!-- 额度分配策略 -->
-        <div class="card">
-          <div class="card-head">
-            <div class="card-title">各平台 / 额度池消耗策略</div>
-            <span class="small muted">默认：前期 45% / 中期 38% / 后期 17%</span>
-          </div>
-          <div v-if="editingPlans.length === 0" class="small muted">
-            暂无可编辑的额度池。新额度池默认使用：前期 2 天 45%、中期 3 天 38%、后期 2 天 17%，对应每日 25/20/15/13/10/9/8%。
-          </div>
-          <div v-for="p in editingPlans" :key="p.id" class="card" style="margin-top: 10px; box-shadow: none; background: var(--panel-2); padding: 12px 14px">
-            <div class="row wrap" style="margin-bottom: 8px">
-              <b>{{ p.label }}</b>
-              <span class="pill" :class="p.source === '模拟数据' ? 'warn' : p.source === '手动输入' ? 'info' : 'ok'">{{ p.source }}</span>
-              <span class="spacer"></span>
-              <div class="seg">
-                <button :class="{ on: planOf(p.id).mode === 'front_loaded' }" :aria-pressed="planOf(p.id).mode === 'front_loaded'" @click="planOf(p.id).mode = 'front_loaded'">前置消耗</button>
-                <button :class="{ on: planOf(p.id).mode === 'uniform' }" :aria-pressed="planOf(p.id).mode === 'uniform'" @click="planOf(p.id).mode = 'uniform'">均匀消耗</button>
-              </div>
-            </div>
-            <template v-if="planOf(p.id).mode === 'front_loaded'">
-              <div class="phase-edit" v-for="ph in planOf(p.id).phases" :key="ph.key">
-                <span class="small">{{ ph.label }}</span>
-                <div class="row">
-                  <input class="input sm" type="number" step="0.5" min="0.1" max="60" :aria-label="`${ph.label}天数`" v-model.number="ph.days" />
-                  <span class="small muted">天</span>
-                </div>
-                <div class="row">
-                  <input class="input sm" type="number" step="1" min="0" max="100" :aria-label="`${ph.label}占比（%）`" v-model.number="ph.share_percent" />
-                  <span class="small muted">%</span>
+            <template v-if="local.agy_mode === 'manual'">
+              <div class="setting-block">
+                <div class="block-title">短周期（默认 5 小时）</div>
+                <div class="field-grid">
+                  <label class="field">
+                    <span>剩余额度 (%)</span>
+                    <input class="input num" type="number" min="0" max="100" placeholder="如 70" aria-label="短周期剩余额度（%）" v-model.number="local.agy_manual.short_remaining_percent" />
+                  </label>
+                  <label class="field">
+                    <span>窗口时长（分钟）</span>
+                    <input class="input num" type="number" min="1" aria-label="短周期窗口时长（分钟）" v-model.number="local.agy_manual.short_window_minutes" />
+                  </label>
+                  <label class="field grow">
+                    <span>重置时间</span>
+                    <input class="input" type="datetime-local" aria-label="短周期重置时间" :value="toLocalInput(local.agy_manual.short_resets_at)" @input="local.agy_manual.short_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
+                  </label>
+                  <button class="btn sm field-btn" @click="fillAgyNow('short')">设为现在 + 1 周期</button>
                 </div>
               </div>
-              <div class="small" :class="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01 ? '' : 'muted'" :style="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01 ? 'color: var(--warn)' : ''">
-                占比合计 {{ shareSum(planOf(p.id)).toFixed(1) }}%，共 {{ daySum(planOf(p.id)).toFixed(1) }} 天<template v-if="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01">（保存时自动归一化到 100%）</template>
+              <div class="setting-block">
+                <div class="block-title">周额度（默认 7 天）</div>
+                <div class="field-grid">
+                  <label class="field">
+                    <span>剩余额度 (%)</span>
+                    <input class="input num" type="number" min="0" max="100" placeholder="如 40" aria-label="周额度剩余（%）" v-model.number="local.agy_manual.weekly_remaining_percent" />
+                  </label>
+                  <label class="field">
+                    <span>窗口时长（分钟）</span>
+                    <input class="input num" type="number" min="1" aria-label="周额度窗口时长（分钟）" v-model.number="local.agy_manual.weekly_window_minutes" />
+                  </label>
+                  <label class="field grow">
+                    <span>重置时间</span>
+                    <input class="input" type="datetime-local" aria-label="周额度重置时间" :value="toLocalInput(local.agy_manual.weekly_resets_at)" @input="local.agy_manual.weekly_resets_at = fromLocalInput(($event.target as HTMLInputElement).value)" />
+                  </label>
+                  <button class="btn sm field-btn" @click="fillAgyNow('weekly')">设为现在 + 1 周期</button>
+                </div>
               </div>
+              <div class="note-text">保存后立即按手动数据计算计划；若重置时间已过，卡片会标记“手动数据已过期”而不是当作额度耗尽。</div>
             </template>
-            <div class="small muted" v-else>均匀消耗：按周期进度线性消耗，不受前中后期比例影响（占比合计 {{ shareSum(planOf(p.id)).toFixed(0) }}% 仅保留不生效）。</div>
-            <div class="row wrap" style="margin-top: 10px">
-              <div class="field">
-                <label>应急储备比例 (%)</label>
-                <input class="input sm" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 应急储备比例（%）`" v-model.number="planOf(p.id).reserve_percent" />
+            <div v-else-if="local.agy_mode === 'mock'" class="note-text" style="margin-top: 10px">
+              模拟数据随真实时间推进（短周期 5 小时 / 周额度 7 天），卡片与规划页均会显示“模拟数据”标记。
+            </div>
+          </section>
+
+          <!-- 情报源 -->
+          <section class="settings-section">
+            <div class="section-head">
+              <span class="section-title">重置情报数据源</span>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">tokenusage.dev 公开 JSON API</div>
+                <div class="row-desc">官方账号重置公告的第三方监测记录（Codex / Antigravity）。只读、无需密钥；展示时保留来源署名链接。</div>
               </div>
-              <div class="field">
-                <label>消耗偏差预警阈值 (pp)</label>
-                <input class="input sm" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 消耗偏差预警阈值（pp）`" v-model.number="planOf(p.id).deviation_threshold_percent" />
+              <button class="switch" :class="{ on: local.tokenusage_enabled }" role="switch" :aria-checked="local.tokenusage_enabled" aria-label="启用 tokenusage.dev 情报源" @click="local.tokenusage_enabled = !local.tokenusage_enabled"></button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">情报检查间隔</div>
+                <div class="row-desc">默认 5 分钟；低于 5 分钟会按 5 分钟处理，以遵守数据源访问频率限制。</div>
               </div>
-              <div class="field" style="flex: 1"></div>
-              <div class="row">
-                <span class="small muted">临时加速消耗</span>
-                <button class="switch" :class="{ on: planOf(p.id).temp_boost }" role="switch" :aria-checked="planOf(p.id).temp_boost" :aria-label="`${p.label} 临时加速消耗`" @click="togglePoolBoost(p.id)"></button>
+              <div class="inline-control">
+                <input class="input num" type="number" min="5" max="240" aria-label="情报检查间隔（分钟）" v-model.number="local.refresh_intel_minutes" />
+                <span class="unit">分钟</span>
               </div>
             </div>
-            <div class="small faint" style="margin-top: 6px">应急储备与预警阈值分开计算：偏差超过阈值记为偏快/偏慢；实际剩余跌破储备或按平均速度预计会跌破储备时记为“消耗过快”。</div>
-          </div>
-        </div>
+            <div class="provider-status">
+              <span class="dot" :class="dashboard.runtime.intel_error ? 'err' : dashboard.runtime.intel_last_success_at ? 'ok' : ''"></span>
+              <span>
+                最近检查：{{ fmtShortDateTime(dashboard.runtime.intel_last_poll_at) }}
+                <template v-if="dashboard.runtime.intel_error"> · <span class="bad-text">{{ dashboard.runtime.intel_error }}</span></template>
+              </span>
+            </div>
+          </section>
+        </template>
 
-        <!-- 通知 -->
-        <div class="card">
-          <div class="card-head"><div class="card-title">系统通知</div></div>
-          <div class="checkline">
-            <button class="switch" :class="{ on: local.notifications.enabled }" role="switch" :aria-checked="local.notifications.enabled" aria-label="启用 Windows 系统通知" @click="local.notifications.enabled = !local.notifications.enabled"></button>
-            <span>启用 Windows 系统通知</span>
-          </div>
-          <div class="checkline">
-            <button class="switch" :class="{ on: local.notifications.intel_new }" role="switch" :aria-checked="local.notifications.intel_new" aria-label="发现新重置情报时提醒" @click="local.notifications.intel_new = !local.notifications.intel_new" :disabled="!local.notifications.enabled"></button>
-            <span>发现新重置情报时提醒</span>
-          </div>
-          <div class="checkline">
-            <button class="switch" :class="{ on: local.notifications.anomaly }" role="switch" :aria-checked="local.notifications.anomaly" aria-label="疑似提前重置或额度恢复等异常时提醒" @click="local.notifications.anomaly = !local.notifications.anomaly" :disabled="!local.notifications.enabled"></button>
-            <span>疑似提前重置 / 额度恢复等异常时提醒（二次采样确认后）</span>
-          </div>
-          <div class="small muted">首次同步情报历史时不会产生通知。关闭窗口后程序留在系统托盘继续后台调度。</div>
-        </div>
+        <template v-else-if="section === 'plans'">
+          <!-- 额度分配策略 -->
+          <section class="settings-section first">
+            <div class="section-head">
+              <span class="section-title">各平台 / 额度池消耗策略</span>
+              <span class="section-meta">默认：前期 45% / 中期 38% / 后期 17%</span>
+            </div>
+            <div v-if="editingPlans.length === 0" class="note-text">
+              暂无可编辑的额度池。新额度池默认使用：前期 2 天 45%、中期 3 天 38%、后期 2 天 17%，对应每日 25/20/15/13/10/9/8%。
+            </div>
+            <div v-for="p in editingPlans" :key="p.id" class="plan-edit">
+              <div class="plan-edit-head">
+                <span class="plan-edit-name">{{ p.label }}</span>
+                <span class="source-text" :class="p.source === '模拟数据' ? 'warn' : p.source === '手动输入' ? 'info' : 'ok'">{{ p.source }}</span>
+                <div class="spacer"></div>
+                <div class="seg">
+                  <button :class="{ on: planOf(p.id).mode === 'front_loaded' }" :aria-pressed="planOf(p.id).mode === 'front_loaded'" @click="planOf(p.id).mode = 'front_loaded'">前置消耗</button>
+                  <button :class="{ on: planOf(p.id).mode === 'uniform' }" :aria-pressed="planOf(p.id).mode === 'uniform'" @click="planOf(p.id).mode = 'uniform'">均匀消耗</button>
+                </div>
+              </div>
+              <template v-if="planOf(p.id).mode === 'front_loaded'">
+                <div class="phase-edit" v-for="ph in planOf(p.id).phases" :key="ph.key">
+                  <span class="phase-edit-label">{{ ph.label }}</span>
+                  <label class="inline-field">
+                    <input class="input num" type="number" step="0.5" min="0.1" max="60" :aria-label="`${ph.label}天数`" v-model.number="ph.days" />
+                    <span>天</span>
+                  </label>
+                  <label class="inline-field">
+                    <input class="input num" type="number" step="1" min="0" max="100" :aria-label="`${ph.label}占比（%）`" v-model.number="ph.share_percent" />
+                    <span>%</span>
+                  </label>
+                </div>
+                <div class="phase-sum" :class="{ warn: Math.abs(shareSum(planOf(p.id)) - 100) > 0.01 }">
+                  占比合计 {{ shareSum(planOf(p.id)).toFixed(1) }}%，共 {{ daySum(planOf(p.id)).toFixed(1) }} 天<template v-if="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01">（保存时自动归一化到 100%）</template>
+                </div>
+              </template>
+              <div v-else class="note-text">均匀消耗：按周期进度线性消耗，不受前中后期比例影响（占比合计 {{ shareSum(planOf(p.id)).toFixed(0) }}% 仅保留不生效）。</div>
+              <div class="plan-params">
+                <label class="field">
+                  <span>应急储备比例 (%)</span>
+                  <input class="input num" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 应急储备比例（%）`" v-model.number="planOf(p.id).reserve_percent" />
+                </label>
+                <label class="field">
+                  <span>消耗偏差预警阈值 (pp)</span>
+                  <input class="input num" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 消耗偏差预警阈值（pp）`" v-model.number="planOf(p.id).deviation_threshold_percent" />
+                </label>
+                <div class="boost-toggle">
+                  <span>临时加速消耗</span>
+                  <button class="switch" :class="{ on: planOf(p.id).temp_boost }" role="switch" :aria-checked="planOf(p.id).temp_boost" :aria-label="`${p.label} 临时加速消耗`" @click="togglePoolBoost(p.id)"></button>
+                </div>
+              </div>
+              <p class="note-text">应急储备与预警阈值分开计算：偏差超过阈值记为偏快/偏慢；实际剩余跌破储备或按平均速度预计会跌破储备时记为“消耗过快”。</p>
+            </div>
+          </section>
+        </template>
+
+        <template v-else>
+          <!-- 通知 -->
+          <section class="settings-section first">
+            <div class="section-head">
+              <span class="section-title">系统通知</span>
+            </div>
+            <div class="setting-row">
+              <div><div class="row-label">启用 Windows 系统通知</div></div>
+              <button class="switch" :class="{ on: local.notifications.enabled }" role="switch" :aria-checked="local.notifications.enabled" aria-label="启用 Windows 系统通知" @click="local.notifications.enabled = !local.notifications.enabled"></button>
+            </div>
+            <div class="setting-row">
+              <div><div class="row-label">发现新重置情报时提醒</div></div>
+              <button class="switch" :class="{ on: local.notifications.intel_new }" role="switch" :aria-checked="local.notifications.intel_new" aria-label="发现新重置情报时提醒" @click="local.notifications.intel_new = !local.notifications.intel_new" :disabled="!local.notifications.enabled"></button>
+            </div>
+            <div class="setting-row">
+              <div><div class="row-label">疑似提前重置 / 额度恢复等异常时提醒（二次采样确认后）</div></div>
+              <button class="switch" :class="{ on: local.notifications.anomaly }" role="switch" :aria-checked="local.notifications.anomaly" aria-label="疑似提前重置或额度恢复等异常时提醒" @click="local.notifications.anomaly = !local.notifications.anomaly" :disabled="!local.notifications.enabled"></button>
+            </div>
+            <p class="note-text">首次同步情报历史时不会产生通知。关闭窗口后程序留在系统托盘继续后台调度。</p>
+          </section>
+        </template>
       </div>
     </div>
 
     <Transition name="savebar">
       <div v-if="dirty || saving" class="save-bar">
-        <button class="btn btn-primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存设置' }}</button>
+        <button class="btn primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存设置' }}</button>
         <button class="btn" :disabled="saving" @click="resetLocal">放弃修改</button>
-        <span class="small" style="color: var(--warn)">{{ saving ? '正在保存…' : '有未保存的修改' }}</span>
+        <span class="save-state">{{ saving ? '正在保存…' : '有未保存的修改' }}</span>
       </div>
     </Transition>
 
