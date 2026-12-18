@@ -1,31 +1,38 @@
 name: Dependabot auto-merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
 
 permissions:
   contents: write
   pull-requests: write
-  checks: read
+  actions: read
 
 jobs:
   auto-merge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
-      - name: Wait for CI and merge
+      - name: Merge Dependabot PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          for _ in $(seq 1 30); do
-            count=$(gh pr checks "$PR_URL" --json name --jq 'length' 2>/dev/null || echo 0)
-            if [ "$count" -gt 0 ]; then
-              break
-            fi
-            sleep 10
-          done
-          gh pr checks "$PR_URL" --watch --fail-fast
-          gh pr merge "$PR_URL" --merge --delete-branch
+          pr=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '[.[] | select(.state == "open")][0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "No open PR for $HEAD_SHA"
+            exit 0
+          fi
+          author=$(gh pr view "$pr" --repo "$REPO" --json author --jq '.author.login')
+          head=$(gh pr view "$pr" --repo "$REPO" --json headRefName --jq '.headRefName')
+          if [ "$author" != "app/dependabot" ] || [ "${head#dependabot/}" = "$head" ]; then
+            echo "PR #$pr ($author, $head) is not a Dependabot PR, skipping"
+            exit 0
+          fi
+          gh pr merge "$pr" --repo "$REPO" --merge --delete-branch
