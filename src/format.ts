@@ -14,6 +14,13 @@ export function fmtShortDateTime(ts: number | null | undefined): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+// 北京时间（UTC+8，中国无夏令时）的短日期时间，用于与倒计时并排展示
+export function fmtBeijingShort(ts: number | null | undefined): string {
+  if (!ts) return '—';
+  const d = new Date((ts + 8 * 3600) * 1000);
+  return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
 export function fmtClock(ts: number | null | undefined): string {
   if (!ts) return '—';
   const d = new Date(ts * 1000);

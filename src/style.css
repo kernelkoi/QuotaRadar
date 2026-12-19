@@ -1136,6 +1136,9 @@ code {
 .w-meta .fact.boost {
   color: var(--warn);
 }
+.w-meta .fact.reset-at {
+  color: var(--text3);
+}
 .vsep {
   flex: 0 0 auto;
   width: 1px;

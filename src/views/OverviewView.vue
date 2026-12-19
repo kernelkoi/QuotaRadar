@@ -6,6 +6,7 @@ import Icon from '../components/Icon.vue';
 import {
   fmtDateTime,
   fmtShortDateTime,
+  fmtBeijingShort,
   fmtDuration,
   statusLabel,
   statusHint,
@@ -146,6 +147,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
                 <span class="fact">{{ deviationText(wv) }}</span>
                 <span class="vsep"></span>
                 <span class="fact">{{ resetText(wv) }}</span>
+                <span v-if="wv.window.resets_at" class="fact reset-at">北京时间 {{ fmtBeijingShort(wv.window.resets_at) }}</span>
                 <span v-if="wv.eval.temp_boost" class="fact boost">临时加速中</span>
               </template>
               <template v-else>
