@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { Dashboard, MultiSeries, PlannerView, PoolView } from '../types';
+import type { Dashboard, HistoryView, MultiSeries, PlannerView, PoolView } from '../types';
 import { api } from '../api';
 import LineChart from '../components/LineChart.vue';
 import MultiLineChart from '../components/MultiLineChart.vue';
@@ -13,7 +13,12 @@ import {
   statusHint,
   eventKindLabel,
   platformLabel,
+  dayKey,
+  fmtDateWithWeekday,
 } from '../format';
+import { isShortWindow, sourceShort, sourceShortOf, sourceToneOf, statusTone } from '../present';
+import { daysModeLabel, gapThresholdSec, normalizeChartMode, sortByCaptured, summarizeByDay } from '../components/chartMath';
+import type { ChartMode } from '../components/chartMath';
 
 const props = defineProps<{
   dashboard: Dashboard;
@@ -33,21 +38,11 @@ let loadSeq = 0;
 let viewKey = '';
 let allKey = '';
 
-function sourceShort(pool: PoolView): string {
-  const s = pool.snapshot.source;
-  return s === 'codex-app-server' || s === 'agy-cli' ? '真实采集' : s === 'manual' ? '手动输入' : '模拟数据';
-}
-function sourceTone(source: string): string {
-  return source === 'mock' ? 'warn' : source === 'manual' ? 'info' : 'ok';
-}
 function sourceDetail(v: PlannerView): string {
   const head = v.source === 'mock' ? '模拟数据' : v.source === 'manual' ? '手动输入' : '真实采集';
   const label = v.source_label || '';
   if (!label.startsWith(head)) return label;
   return label.slice(head.length).replace(/^\s*·\s*/, '');
-}
-function statusTone(s: string): string {
-  return s === 'on_track' ? 'ok' : s === 'under' ? 'info' : s === 'fast' ? 'warn' : 'bad';
 }
 
 const poolOptions = computed(() =>
@@ -129,6 +124,41 @@ watch(
   { immediate: true }
 );
 
+// 图表时间范围按窗口类型分别记忆：长窗口默认「全周期」（数据从左往右逐步填满），短窗口默认「最近」
+const MODE_KEY = 'qr_chart_mode';
+const chartMode = ref<ChartMode>('recent');
+const currentMinutes = computed(() => windowOptions.value.find((o) => o.kind === windowKind.value)?.minutes ?? null);
+
+function readModes(): Record<string, unknown> {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(MODE_KEY) ?? '{}');
+    return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+watch(
+  [windowKind, currentMinutes],
+  ([kind, minutes]) => {
+    chartMode.value = kind ? normalizeChartMode(readModes()[kind], minutes) : 'recent';
+  },
+  { immediate: true }
+);
+
+function setChartMode(mode: ChartMode) {
+  chartMode.value = mode;
+  if (!windowKind.value) return;
+  try {
+    localStorage.setItem(MODE_KEY, JSON.stringify({ ...readModes(), [windowKind.value]: mode }));
+  } catch {
+    // 忽略本地存储不可用
+  }
+}
+
+// 采样缺口判定阈值：相邻采样间隔超过它就视为那段时间没有采集
+const gapSec = computed(() => gapThresholdSec(props.dashboard.settings.refresh_provider_minutes));
+
 // 从额度详情页进入时定位到指定额度池与窗口
 watch(
   () => props.focus,
@@ -141,10 +171,6 @@ watch(
   },
   { immediate: true }
 );
-
-function isShortWindow(mins: number | null): boolean {
-  return mins !== null && mins < 1440;
-}
 
 function findPool(id: string) {
   return props.dashboard.pools.find((p) => p.snapshot.pool_id === id);
@@ -177,7 +203,7 @@ function statusLabelOf(v: PlannerView | null | undefined): string {
   return v?.eval ? statusLabel(v.eval.status) : '缺少重置时间';
 }
 function statusHintOf(v: PlannerView | null | undefined): string {
-  return v?.eval ? statusHint(v.eval.status) : '缺少窗口时长或重置时间';
+  return v?.eval ? statusHint(v.eval.status, v.eval) : '缺少窗口时长或重置时间';
 }
 function statusToneOf(v: PlannerView | null | undefined): string {
   return v?.eval ? statusTone(v.eval.status) : '';
@@ -253,6 +279,45 @@ const plannerKey = computed(
 );
 watch([poolId, windowKind, plannerKey], load, { immediate: true });
 
+// 「近 N 天」的跨周期历史只在切到该视图时按需拉取；其余视图不请求，也不占内存。
+// 随 plannerKey 一起刷新，保证与新采样同步。
+const histories = ref<Record<string, HistoryView | null>>({});
+const historyError = ref(false);
+let historySeq = 0;
+
+function histKey(pool: PoolView, kind: string): string {
+  return `${pool.snapshot.platform}|${pool.snapshot.pool_id}|${kind}`;
+}
+
+async function loadHistory() {
+  const kind = windowKind.value;
+  if (chartMode.value !== 'days' || !kind) {
+    ++historySeq;
+    histories.value = {};
+    historyError.value = false;
+    return;
+  }
+  const seq = ++historySeq;
+  historyError.value = false;
+  const targets = poolId.value === ALL ? props.dashboard.pools : props.dashboard.pools.filter((p) => p.snapshot.pool_id === poolId.value);
+  const entries = await Promise.all(
+    targets.map(async (pool) => {
+      const k = kindForPool(pool);
+      const key = histKey(pool, kind);
+      if (!k) return { key, view: null, error: false };
+      try {
+        return { key, view: await api.history(pool.snapshot.platform, pool.snapshot.pool_id, kind), error: false };
+      } catch {
+        return { key, view: null, error: true };
+      }
+    })
+  );
+  if (seq !== historySeq) return;
+  histories.value = Object.fromEntries(entries.map((e) => [e.key, e.view]));
+  historyError.value = entries.some((e) => e.error);
+}
+watch([chartMode, poolId, windowKind, plannerKey], loadHistory, { immediate: true });
+
 function selectPool(e: Event) {
   poolId.value = (e.target as HTMLSelectElement).value;
   ensureWindow();
@@ -285,6 +350,7 @@ const allSeries = computed<MultiSeries[]>(() => {
     const v = e.view;
     if (!v) return;
     const idx = poolColorIndex.value.get(e.pool.snapshot.pool_id) ?? 0;
+    const h = chartMode.value === 'days' ? (histories.value[histKey(e.pool, kindForPool(e.pool))] ?? null) : null;
     out.push({
       id: e.pool.snapshot.pool_id,
       label: `${e.pool.snapshot.pool_label} · ${v.window.label}`,
@@ -294,13 +360,31 @@ const allSeries = computed<MultiSeries[]>(() => {
       windowStart: windowStartOf(v),
       resetsAt: v.window.resets_at,
       reserve: v.plan.reserve_percent,
+      history: h?.samples ?? null,
+      historyCurves: h?.curves ?? null,
+      historySince: h?.since ?? null,
     });
   });
   return out;
 });
 
 const windowKindLabel = computed(() => windowOptions.value.find((o) => o.kind === windowKind.value)?.label ?? '');
-const totalSamples = computed(() => allViews.value.reduce((n, e) => n + (e.view?.samples.length ?? 0), 0));
+// 图上与表里的采样：「近 N 天」用跨周期历史，其余视图是当前周期内的采样
+const chartSamplesOf = (v: PlannerView | null | undefined, h: HistoryView | null | undefined) =>
+  chartMode.value === 'days' ? (h?.samples ?? []) : (v?.samples ?? []);
+const totalSamples = computed(() =>
+  allViews.value.reduce((n, e) => n + chartSamplesOf(e.view, chartMode.value === 'days' ? (histories.value[histKey(e.pool, kindForPool(e.pool))] ?? null) : null).length, 0)
+);
+const historyView = computed(() => {
+  const pool = findPool(poolId.value);
+  return pool ? (histories.value[histKey(pool, kindForPool(pool))] ?? null) : null;
+});
+const chartSamples = computed(() => chartSamplesOf(view.value, historyView.value));
+// 图表标题里的时间范围说明
+const chartScope = computed(() => {
+  const minutes = view.value?.window.window_minutes ?? currentMinutes.value;
+  return chartMode.value === 'days' ? daysModeLabel(minutes) : `当前周期：${view.value?.window.label ?? windowKindLabel.value}`;
+});
 
 const windowStart = computed(() => {
   const v = view.value;
@@ -323,10 +407,12 @@ function dayRange(v: PlannerView, startOffset: number, endOffset: number): strin
   return `${fmtShortDateTime(a)} – ${fmtShortDateTime(Math.min(b, resets))}`;
 }
 
-const historySamples = computed(() => {
-  const list = view.value ? view.value.samples.slice() : [];
-  return list.reverse().slice(0, 16);
-});
+// 历史记录：长窗口按自然日汇总（采样间隔只有几分钟时逐条列出只能覆盖几十分钟），短窗口保留最近的原始采样
+const isLongWindow = computed(() => !isShortWindow(view.value?.window.window_minutes));
+const tableSamples = computed(() => sortByCaptured(chartSamples.value));
+const dayRows = computed(() => summarizeByDay(tableSamples.value, gapSec.value).reverse());
+const todayKey = computed(() => dayKey(props.now));
+const historySamples = computed(() => tableSamples.value.slice().reverse().slice(0, 16));
 const showAllHistory = ref(false);
 const visibleHistory = computed(() => (showAllHistory.value ? historySamples.value : historySamples.value.slice(0, 8)));
 </script>
@@ -350,7 +436,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
         </div>
         <div class="spacer"></div>
         <template v-if="poolId !== ALL && view">
-          <span class="source-text" :class="sourceTone(view.source)">{{ view.source === 'mock' ? '模拟数据' : view.source === 'manual' ? '手动输入' : '真实采集' }}</span>
+          <span class="source-text" :class="sourceToneOf(view.source)">{{ sourceShortOf(view.source) }}</span>
           <span v-if="sourceDetail(view)" class="meta-text">{{ sourceDetail(view) }}</span>
         </template>
         <span v-else-if="poolId === ALL && allViews.length" class="meta-text">共 {{ allViews.length }} 个额度池 · 点击摘要行查看该池详情</span>
@@ -371,9 +457,9 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
           <section class="section first">
             <div class="section-head">
               <span class="section-title">实际剩余 vs 计划剩余 · 全部额度池</span>
-              <span class="section-meta">{{ windowKindLabel }} · 采样 {{ totalSamples }} 点</span>
+              <span class="section-meta">{{ chartMode === 'days' ? chartScope : windowKindLabel }} · 采样 {{ totalSamples }} 点</span>
             </div>
-            <MultiLineChart :series="allSeries" :now="now" />
+            <MultiLineChart :series="allSeries" :now="now" :mode="chartMode" :gap-sec="gapSec" :history-error="historyError" @update:mode="setChartMode" />
           </section>
 
           <section class="section">
@@ -464,14 +550,14 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
           <span class="status" :class="statusTone(view.eval.status)">
             <i class="dot"></i>{{ statusLabel(view.eval.status) }}
           </span>
-          <span>{{ statusHint(view.eval.status) }}；周期进度按实际重置时间换算，而非星期或自然日。</span>
+          <span>{{ statusHint(view.eval.status, view.eval) }}；周期进度按实际重置时间换算，而非星期或自然日。</span>
         </div>
 
         <!-- 曲线 -->
         <section class="section">
           <div class="section-head">
             <span class="section-title">实际额度消耗曲线 vs 计划额度消耗曲线</span>
-            <span class="section-meta">当前周期：{{ view.window.label }} · 采样 {{ view.samples.length }} 点</span>
+            <span class="section-meta">{{ chartScope }} · 采样 {{ chartSamples.length }} 点</span>
           </div>
           <LineChart
             :curve="view.curve"
@@ -481,6 +567,13 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             :resets-at="view.window.resets_at"
             :reserve="view.plan.reserve_percent"
             :threshold="view.plan.deviation_threshold_percent"
+            :mode="chartMode"
+            :gap-sec="gapSec"
+            :history="historyView?.samples ?? null"
+            :history-curves="historyView?.curves ?? null"
+            :history-since="historyView?.since ?? null"
+            :history-error="historyError"
+            @update:mode="setChartMode"
           />
         </section>
 
@@ -501,14 +594,14 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
               </div>
             </template>
             <div v-else class="note-text">均匀消耗模式：整个周期按时间线性消耗，忽略前中后期比例。</div>
-            <div class="note-text" style="margin-top: 10px; line-height: 1.7">
+            <div class="note-text plan-note">
               总周期 {{ view.eval ? view.eval.total_days.toFixed(2) : '—' }} 天 · 应急储备 <b>{{ view.plan.reserve_percent }}%</b> · 偏差预警阈值 <b>±{{ view.plan.deviation_threshold_percent }} pp</b>
               <template v-if="view.plan.temp_boost"> · <span class="boost">临时加速消耗已启用</span></template>
               <br />
               计划剩余 = 应急储备 + (100% − 应急储备) × 原始理想剩余比例；应急储备与预警阈值分开判定。
-              <template v-if="shareSum !== 100">当前占比合计 {{ shareSum.toFixed(1) }}%，保存时会自动归一化。</template>
+              <template v-if="Math.abs(shareSum - 100) > 0.01">当前占比合计 {{ shareSum.toFixed(1) }}%，保存时会自动归一化。</template>
             </div>
-            <div class="note-text" style="margin-top: 8px">
+            <div class="note-text plan-note-more">
               在「设置 → 额度分配策略」中可修改该额度池的阶段天数、比例、储备、阈值与模式。
             </div>
           </section>
@@ -522,7 +615,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             <div class="table-scroll">
               <table class="data-table day-table">
                 <thead>
-                  <tr><th>周期日</th><th>时间范围</th><th style="width: 44%">预算占比</th></tr>
+                  <tr><th>周期日</th><th>时间范围</th><th class="col-wide">预算占比</th></tr>
                 </thead>
                 <tbody>
                   <tr v-for="d in view.daily_budgets" :key="d.day_index" :class="{ current: view.eval && !view.eval.window_ended && view.eval.day_index === d.day_index }">
@@ -531,7 +624,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                     <td>
                       <div class="bar-cell">
                         <div class="bar-track"><div :style="{ width: (d.weight_percent / maxWeight) * 100 + '%' }"></div></div>
-                        <span style="width: 44px; text-align: right">{{ d.weight_percent.toFixed(1) }}%</span>
+                        <span class="bar-value">{{ d.weight_percent.toFixed(1) }}%</span>
                       </div>
                     </td>
                   </tr>
@@ -545,30 +638,64 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
         <section class="section">
           <div class="section-head">
             <span class="section-title">历史额度变化记录</span>
-            <span class="section-meta">保留最近 60 天采样 · 最多显示最近 16 条</span>
+            <span class="section-meta">
+              {{ isLongWindow ? `${chartMode === 'days' ? chartScope : '当前周期'} · 按自然日汇总 · ` : '' }}保留最近 60 天采样{{ isLongWindow ? '' : ' · 最多显示最近 16 条' }}
+            </span>
           </div>
-          <div v-if="historySamples.length === 0" class="note-text">当前窗口内暂无采样记录。</div>
-          <div v-else class="table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr><th>采集时间</th><th>剩余</th><th>已用</th><th>窗口重置时间</th><th>来源</th></tr>
-              </thead>
-              <tbody>
-                <tr v-for="s in visibleHistory" :key="s.captured_at">
-                  <td>{{ fmtDateTime(s.captured_at) }}</td>
-                  <td>{{ fmtPct(s.remaining_percent, 1) }}</td>
-                  <td>{{ fmtPct(s.used_percent, 1) }}</td>
-                  <td class="muted">{{ fmtDateTime(s.resets_at) }}</td>
-                  <td class="muted">{{ s.source === 'codex-app-server' ? '真实采集' : s.source === 'manual' ? '手动输入' : '模拟数据' }}</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <div v-if="historySamples.length > 8" class="table-more">
-            <button class="btn ghost sm" :aria-expanded="showAllHistory" @click="showAllHistory = !showAllHistory">
-              {{ showAllHistory ? '收起' : `展开全部 ${historySamples.length} 条` }}
-            </button>
-          </div>
+
+          <!-- 长窗口：按天汇总 -->
+          <template v-if="isLongWindow">
+            <div v-if="!dayRows.length" class="note-text">当前范围内暂无采样记录。</div>
+            <div v-else class="table-scroll">
+              <table class="data-table day-summary-table">
+                <thead>
+                  <tr><th>日期</th><th>采样</th><th>期初剩余</th><th>期末剩余</th><th>当日消耗</th><th>备注</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="d in dayRows" :key="d.day" :class="{ current: d.day === todayKey }">
+                    <td>{{ fmtDateWithWeekday(d.day) }}</td>
+                    <td class="muted">{{ d.count }}</td>
+                    <td>{{ fmtPct(d.startRemaining, 1) }}</td>
+                    <td>{{ fmtPct(d.endRemaining, 1) }}</td>
+                    <td><b>{{ fmtPct(d.consumed, 1) }}</b></td>
+                    <td class="muted">
+                      <span v-if="d.recovered" class="tag warn">含重置</span>
+                      <span v-if="d.gaps">{{ d.recovered ? ' ' : '' }}{{ d.gaps }} 处未采集</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="dayRows.length" class="note-text note-gap">
+              当日消耗为相邻采样间剩余下降量之和，重置 / 额度恢复带来的回升不计入；「未采集」指相邻两次采样间隔超过 {{ Math.round(gapSec / 60) }} 分钟（应用未运行或采集失败）。
+            </div>
+          </template>
+
+          <!-- 短窗口：最近的原始采样 -->
+          <template v-else>
+            <div v-if="historySamples.length === 0" class="note-text">当前窗口内暂无采样记录。</div>
+            <div v-else class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr><th>采集时间</th><th>剩余</th><th>已用</th><th>窗口重置时间</th><th>来源</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="s in visibleHistory" :key="s.captured_at">
+                    <td>{{ fmtDateTime(s.captured_at) }}</td>
+                    <td>{{ fmtPct(s.remaining_percent, 1) }}</td>
+                    <td>{{ fmtPct(s.used_percent, 1) }}</td>
+                    <td class="muted">{{ fmtDateTime(s.resets_at) }}</td>
+                    <td class="muted">{{ sourceShortOf(s.source) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="historySamples.length > 8" class="table-more">
+              <button class="btn ghost sm" :aria-expanded="showAllHistory" @click="showAllHistory = !showAllHistory">
+                {{ showAllHistory ? '收起' : `展开全部 ${historySamples.length} 条` }}
+              </button>
+            </div>
+          </template>
 
           <div class="subsection">
             <div class="sub-title">重置 / 异常事件</div>

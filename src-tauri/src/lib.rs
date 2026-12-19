@@ -1,7 +1,10 @@
+mod autostart;
 mod commands;
 mod engine;
 mod events;
 mod intelligence;
+mod local_time;
+mod log;
 mod models;
 mod planner;
 mod providers;
@@ -74,13 +77,14 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     crate::scheduler::dispatch_anomaly_notices(&app2, &st, &notices);
                     crate::scheduler::dispatch_intel_notices(&app2, &st, &new_items);
                     let _ = app2.emit("qr://updated", ());
-                    if st.settings().notifications.enabled {
-                        let n = st.store.unread_count();
+                    // 有未读情报时才提示，避免每次刷新都弹一条「0 条未读」
+                    let unread = st.store.unread_count();
+                    if unread > 0 && st.settings().notifications.enabled {
                         let _ = app2
                             .notification()
                             .builder()
                             .title("QuotaRadar")
-                            .body(format!("刷新完成，当前有 {n} 条未读重置情报"))
+                            .body(format!("刷新完成，当前有 {unread} 条未读重置情报"))
                             .show();
                     }
                 });
@@ -105,17 +109,39 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 由开机自启拉起时窗口保持隐藏，只在托盘里运行（见 autostart 模块）
+    let at_login = autostart::launched_at_login();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
         .plugin(tauri_plugin_notification::init())
-        .setup(|app| {
+        .setup(move |app| {
+            // 窗口在配置里默认不可见：平时启动在这里显示，登录自启则留在托盘
+            if !at_login {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            }
             let dir = app.path().app_data_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            // 先初始化日志，后续启动阶段的失败都能落盘（release 构建没有控制台）
+            log::init(&dir.join("quotaradar.log"));
+            log::info!("QuotaRadar {} 启动", env!("CARGO_PKG_VERSION"));
             let db_path = dir.join("quotaradar.db");
-            let store = storage::Store::open(&db_path).map_err(|e| format!("无法打开数据库 {}：{e}", db_path.display()))?;
+            let store = match storage::Store::open(&db_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warning!("无法打开数据库 {}：{e}", db_path.display());
+                    return Err(format!("无法打开数据库 {}：{e}", db_path.display()).into());
+                }
+            };
             let state = AppState::new(store);
             app.manage(state.clone());
+            // 开机自启以已保存的设置为准：每次启动对齐一次，程序移动 / 重装后登记的启动命令失效也能自动修复
+            let name = autostart::app_name(&app.config().identifier);
+            if let Err(e) = autostart::sync(&name, state.settings().autostart) {
+                log::warning!("{e}");
+            }
             setup_tray(app.handle())?;
             scheduler::spawn(app.handle().clone(), state);
             Ok(())
@@ -138,6 +164,7 @@ pub fn run() {
             commands::get_dashboard,
             commands::refresh_now,
             commands::get_planner,
+            commands::get_history,
             commands::get_intel,
             commands::mark_intel_read,
             commands::get_settings,

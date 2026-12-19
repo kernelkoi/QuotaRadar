@@ -2,16 +2,21 @@ use crate::models::IntelItem;
 
 pub mod tokenusage;
 
-/// 汇总所有启用的情报源。返回 (items, errors)；部分失败时仍返回成功条目。
-pub async fn fetch_all(client: &reqwest::Client, tokenusage_enabled: bool, now: i64) -> (Vec<IntelItem>, Vec<String>) {
-    let mut items = Vec::new();
-    let mut errors = Vec::new();
+/// 单个情报源（按平台）一次抓取的结果：成功时带条目，失败时带错误信息。
+#[derive(Debug)]
+pub struct SourceResult {
+    pub platform: String,
+    pub items: Vec<IntelItem>,
+    pub error: Option<String>,
+}
+
+/// 汇总所有启用的情报源，按平台逐个返回结果；部分平台失败不影响其余平台的条目。
+pub async fn fetch_all(client: &reqwest::Client, tokenusage_enabled: bool, now: i64) -> Vec<SourceResult> {
+    let mut out = Vec::new();
     if tokenusage_enabled {
-        let (mut v, mut e) = tokenusage::fetch(client, now).await;
-        items.append(&mut v);
-        errors.append(&mut e);
+        out.extend(tokenusage::fetch(client, now).await);
     }
-    (items, errors)
+    out
 }
 
 #[cfg(test)]

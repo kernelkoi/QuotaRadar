@@ -31,12 +31,49 @@ pub fn dispatch_intel_notices(app: &AppHandle, state: &AppState, items: &[IntelI
     }
 }
 
+/// 完整性检查间隔。会话通常持续数天，只在启动时检查的话，运行中出现的损坏要等到下次启动才会被发现。
+const INTEGRITY_CHECK_INTERVAL_SECS: i64 = 6 * 3600;
+
+/// 数据库完整性检查：结论写入运行时状态供界面提示。未通过时记日志，并在通知开关打开时发一次系统通知
+/// （同一问题每个会话只通知一次）。检查在阻塞线程上执行。
+async fn run_integrity_check(app: &AppHandle, state: &Arc<AppState>, startup: bool) {
+    let st = Arc::clone(state);
+    let verdict = match tauri::async_runtime::spawn_blocking(move || st.store.quick_check()).await {
+        Ok(v) => v,
+        Err(e) => Err(format!("检查任务异常结束：{e}")),
+    };
+    let changed = state.set_db_integrity(verdict.clone());
+    match &verdict {
+        Ok(()) => {
+            if startup {
+                crate::log::info!("数据库完整性检查通过");
+            }
+        }
+        Err(msg) => {
+            crate::log::warning!("数据库完整性检查未通过：{msg}");
+            if changed && state.settings().notifications.enabled {
+                notify(app, "QuotaRadar · 数据库完整性检查未通过", "额度历史可能已受损，请查看运行日志并备份 quotaradar.db");
+            }
+        }
+    }
+    if changed {
+        let _ = app.emit("qr://updated", ());
+    }
+}
+
 /// 轻量后台调度：按设置的间隔执行额度采集与情报采集，并在有新情报/异常时发系统通知。
 /// 窗口隐藏到托盘后仍继续运行。
 pub fn spawn(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
+        // 先确认库是完好的，再开始写入
+        run_integrity_check(&app, &state, true).await;
+        let mut next_integrity_check = now_ts() + INTEGRITY_CHECK_INTERVAL_SECS;
         // 启动后立即执行第一轮采集（不消耗额度，均为只读状态查询）
         loop {
+            if now_ts() >= next_integrity_check {
+                run_integrity_check(&app, &state, false).await;
+                next_integrity_check = now_ts() + INTEGRITY_CHECK_INTERVAL_SECS;
+            }
             if let Some(notices) = state.run_provider_cycle_if_due().await {
                 dispatch_anomaly_notices(&app, &state, &notices);
                 let _ = app.emit("qr://updated", ());
@@ -46,7 +83,9 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
                 let _ = app.emit("qr://updated", ());
             }
 
-            // 计算下一次唤醒时间：直接睡到下一个到期点；设置变化由 state.wake 唤醒
+            // 计算下一次唤醒时间：直接睡到下一个到期点；设置变化由 state.wake 唤醒。
+            // 失败退避的 retry_at 从失败时刻（即当轮 last_provider_cycle_at）起算且不超过一个采集间隔
+            //（见 engine::backoff_secs），因此按 last_provider_cycle_at + 间隔 唤醒时必然已过 retry_at。
             let now = now_ts();
             let settings = state.settings();
             let (last_p, last_i, recheck) = {

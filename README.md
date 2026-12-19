@@ -46,15 +46,15 @@
 - **重置情报雷达**：聚合 tokenusage.dev 公开数据，标注可信度与原始帖子链接；去重、未读管理、Windows 系统通知（首次同步不刷屏）。
 - **情报 × 规划联动**：官方重置公告提醒；临时加速需用户手动确认且保留应急储备；只有本地采集确认真实恢复后才更新额度周期。
 - **异常检测**：识别正常重置、疑似提前重置、部分额度恢复、重置时间变化、规则变化与账户切换；恢复类异常需约 15 秒后的二次采样确认，避免接口抖动误报。
-- **安静克制的界面**：中文字体、暖色浅色（默认）/ 深色主题（右上角一键即时切换）、托盘常驻后台调度、自绘 SVG 图表、无 UI 框架与路由库。
+- **安静克制的界面**：中文字体、暖色浅色（默认）/ 深色主题（右上角一键即时切换）、托盘常驻后台调度、可开关的开机自启（登录后静默驻留托盘）、自绘 SVG 图表、无 UI 框架与路由库。
 
 ## 下载
 
-在 [Releases](https://github.com/kernelkoi/QuotaRadar/releases) 下载最新的 Windows 安装包（`QuotaRadar_*_x64-setup.exe` 或 `.msi`）。安装包未做代码签名，首次运行若出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」。真实采集需本机已安装并登录 `codex` / `agy` CLI，否则可在设置中使用手动或模拟模式。
+在 [Releases](https://github.com/kernelkoi/QuotaRadar/releases) 下载最新的 Windows 安装包（`QuotaRadar_*_x64-setup.exe` 或 `.msi`）。安装包未做代码签名，首次运行若出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」。真实采集需本机已安装并登录 `codex` / `agy` CLI；Antigravity 也可在设置中改用手动输入或模拟数据（Codex 仅支持真实采集，可在设置中单独关闭）。
 
 ## 快速开始
 
-环境要求：Windows 11、Node.js ≥ 20 + pnpm、Rust（MSVC 工具链）、WebView2 Runtime、已登录的 Codex CLI（`codex` 在 PATH 中）。
+环境要求：Windows 11、Node.js ≥ 22 + pnpm、Rust（MSVC 工具链）、WebView2 Runtime、已登录的 Codex CLI（`codex` 在 PATH 中）。
 
 ```bash
 # 开发模式（热更新）
@@ -64,6 +64,10 @@ pnpm tauri dev
 # 生产构建（不打安装包）
 pnpm tauri build --no-bundle
 # 产物：src-tauri\target\release\quotaradar.exe
+
+# 等价的 package.json 快捷脚本
+pnpm app:dev                   # 同 pnpm tauri dev
+pnpm app:build                 # 同 pnpm tauri build --no-bundle
 ```
 
 运行测试：
@@ -72,14 +76,17 @@ pnpm tauri build --no-bundle
 cd src-tauri
 cargo test          # 后端单元测试（规划算法、异常检测、解析器、存储）
 cd ..
+pnpm test           # 前端单元测试（Node 自带测试运行器，覆盖格式化、额度池展示辅助与图表计算）
 pnpm build          # vue-tsc 类型检查 + 前端构建
 ```
 
-本地数据位置：`%APPDATA%\dev.quotaradar.app\quotaradar.db`（SQLite，WAL 模式）。删除该目录即可重置全部本地数据。
+本地数据位置：`%APPDATA%\dev.quotaradar.app\quotaradar.db`（SQLite，WAL 模式）。同目录下的 `quotaradar.log` 是运行诊断日志（数据库错误、采集失败原因；超过 512 KB 轮转为 `.log.1`，不含任何凭证）。删除该目录即可重置全部本地数据。
+
+应用启动时及之后每 6 小时做一次数据库完整性检查；未通过时界面顶部会提示、日志里有问题详情，并按通知开关发送一次系统通知。
 
 ## 发版
 
-1. 同步修改版本号：`package.json` 与 `src-tauri/tauri.conf.json` 的 `version` 保持一致（如 `0.2.0`），并把 `CHANGELOG.md` 的 `[Unreleased]` 整理为新版本条目。
+1. 同步修改版本号：`package.json`、`src-tauri/Cargo.toml` 与 `src-tauri/tauri.conf.json` 的 `version` 保持一致（如 `0.2.0`），并把 `CHANGELOG.md` 的 `[Unreleased]` 整理为新版本条目。
 2. 提交并推送 `main`。
 3. 打 tag 并推送：
 
@@ -120,10 +127,15 @@ gh release create v0.2.0 --title "QuotaRadar v0.2.0" --notes "更新说明" \
 
 ## 页面
 
-- **总览**：额度池按 Antigravity · Gemini Models → Antigravity · Claude and GPT models 的顺序展示；每个池内按周额度 → 5 小时额度从左到右排列。额度卡片（实际剩余填充 + 计划剩余标记 + 应急储备区）、重置倒计时、消耗速度状态（消耗偏慢 / 符合计划 / 消耗偏快 / 消耗过快）、今日剩余建议可用、预计重置时剩余、预计耗尽时间（至少 1 小时历史后）、官方重置公告提醒与临时加速开关、最新情报、采集状态。
-- **额度规划**：实际剩余曲线 vs 计划剩余曲线（自绘 SVG）、当前时间标记、前中后期策略、每日预算表、历史采样表、重置 / 异常事件；全部额度池对比图使用统一圆形标记并抽稀显示，避免标记堆叠。
+- **总览**：额度池按 Antigravity · Gemini Models → Antigravity · Claude and GPT models 的顺序展示；每个池内按周额度 → 5 小时额度从左到右排列。每个额度窗口显示实际剩余百分比、额度条（实际剩余填充 + 理想剩余「理想 X%」标记）、消耗速度状态与偏差（消耗偏慢 / 符合计划 / 消耗偏快 / 消耗过快）、重置倒计时与重置的北京时间；池上方显示官方重置公告提醒（最新情报）。点击额度卡片进入额度详情页。
+- **额度详情**（从总览卡片点入）：实际剩余 / 计划剩余 / 应急储备条，消耗速度状态与偏差、今日剩余建议可用（短窗口为本窗口剩余建议可用）、预计重置时剩余、预计耗尽时间（至少 1 小时历史后）、近期消耗速度、当前策略（含临时加速状态）、距重置与当前周期、重置卡（仅展示，不自动兑换）、完整数据来源（采集方式、账户、数据状态、最近成功采集），并可跳转到该窗口的规划曲线。
+- **额度规划**：实际剩余曲线 vs 计划剩余曲线（自绘 SVG；单池图带计划 ± 偏差阈值走廊带，「最近」视图 Y 轴随数据自适应），三种时间范围按窗口类型记住（长窗口默认「全周期」）：
+  - **最近**：只画有数据的时段；**全周期**：以整个周期为坐标轴，数据从左往右逐步填满；**近 N 天**：跨周期回看，重置处有竖线标记（按需从本地库加载）。
+  - 时间轴落在整点 / 本地 0 点上，跨多天按自然日标注日期与星期。
+  - 没有采样的时段（程序未运行、采集失败）标为「未采集」：缺口两端剩余相同时连成平线（周期内剩余只降不升，这样画是准确的），不同则用虚线连接，悬停时注明数值是按两端插值的。
+  - 其余：当前时间标记、前中后期策略、每日预算表、按自然日汇总的历史表（短窗口仍列最近采样）、重置 / 异常事件；全部额度池对比图使用统一圆形标记并抽稀显示，避免标记堆叠。鼠标悬停在图上会显示该时刻的实际剩余 / 计划剩余 / 偏差 / 周期进度。
 - **重置情报**：按平台 / 未读筛选；按日期分组的时间线（官方公告经第三方监测转述）；原始公告跳转；标记已读；本机识别的历史重置记录。
-- **设置**：数据采集开关与间隔；AGY 数据来源（官方 CLI / 手动 / 模拟 / 关闭）；各额度池消耗策略；情报源与间隔；通知开关。主题由右上角按钮即时切换。
+- **设置**：数据采集开关与间隔；开机自动启动（登录后在后台启动并驻留托盘，只登记当前用户的启动项）；AGY 数据来源（官方 CLI / 手动 / 模拟 / 关闭）；各额度池消耗策略；情报源与间隔；通知开关。主题由右上角按钮即时切换。采集连续失败时会自动退避重试（2 / 4 / 8 倍间隔，上限取 30 分钟与一个采集间隔中的较大者），这里会显示下次自动重试时间；立即刷新不受退避限制。
 
 ## 规划算法
 
@@ -132,7 +144,7 @@ gh release create v0.2.0 --title "QuotaRadar v0.2.0" --notes "更新说明" \
 - 周期进度 `p = (now − (resetsAt − windowMinutes×60)) / (windowMinutes×60)`。
 - 默认前置消耗策略（7 天）：前期 2 天 45%（第 1–2 天权重 25/20）、中期 3 天 38%（15/13/10）、后期 2 天 17%（9/8）。阶段内分段线性插值，非整数天同样适用；自定义阶段天数时按模板重采样并保持占比。
 - 支持「均匀消耗」模式、应急储备比例（默认 5%）、偏差预警阈值（默认 ±5pp）、临时加速消耗（仅用户手动启用，储备保留）。
-- **计划剩余 = 应急储备 + (100% − 应急储备) × 原始理想剩余比例**。
+- **计划剩余 = 应急储备 + (100% − 应急储备) × 原始理想剩余比例**；启用临时加速时，原始理想剩余比例先做 `raw_remaining.powf(1.5)` 幂次压缩，应急储备不变。
 - 状态判定：偏差 `实际剩余 − 计划剩余` 超过 +阈值 → 消耗偏慢；低于 −阈值 → 消耗偏快；若同时实际剩余 ≤ 储备，或（周期进度 ≥ 10% 时）按周期平均速度外推到重置会跌破储备 → 消耗过快。进度不足 10% 时不做外推，避免周期刚开始就误判。
 - 今日建议可用 = `plan(now) − plan(当日结束)`（按周期内第 N 天）。
 - 近期消耗速度与预计重置时剩余：只取当前窗口内的采样（按重置时间与窗口时长过滤，含 120 秒时钟容差），对最近 6 小时（不足则 24 小时）至少 2 点、跨度 ≥1 小时的采样做最小二乘斜率；预计重置时剩余 = 当前剩余 − 斜率 × 距重置小时数（下限 0），低于应急储备即标记“重置前会击穿储备”。手动输入数据只保留最新快照，不写入历史采样。
@@ -145,21 +157,25 @@ gh release create v0.2.0 --title "QuotaRadar v0.2.0" --notes "更新说明" \
 
 - Codex 公告：`https://tokenusage.dev/api/resets`；Antigravity 公告：`https://tokenusage.dev/api/antigravity-resets`。
 - 数据由 tokenusage.dev 监测官方账号公开帖记录，属于**官方公告的第三方监测转述**；接口不含公告正文与预计重置时间。
-- 复用条件：界面与文档保留署名链接，见总览底部、情报页底部与「数据署名」卡片。
+- 复用条件：界面与文档保留署名链接，见「重置情报」页的「数据署名」卡片。
 - 默认每 5 分钟检查一次（数据源自身每 5 分钟轮询，`s-maxage=15`），支持手动刷新。首次同步的历史消息全部标记已读且不通知；之后只有新消息才触发 Windows 系统通知。去重基于 `tokenusage:{platform}:{postId}`。
 
 ## 技术栈与架构
 
-- **前端**：Vue 3 + TypeScript + Vite，单页四视图，无路由库、无 UI 框架，图表为自绘 SVG。
+- **前端**：Vue 3 + TypeScript + Vite，单页四视图（总览 / 额度规划 / 重置情报 / 设置）+ 额度详情子页，无路由库、无 UI 框架，图表为自绘 SVG。
 - **后端**：Rust（Tauri 2）模块化单体；SQLite（rusqlite bundled）存 `kv`、`samples`、`pool_state`、`intel`、`events`；系统托盘常驻。
-- **数据流**：`scheduler` → `engine.run_provider_cycle / run_intel_cycle` → `providers` / `intelligence` → `storage` → 发出 `qr://updated` 事件 → 前端重新拉取视图。
+- **数据流**：`scheduler` → `engine.run_provider_cycle_if_due / run_intel_cycle_if_due` → `providers` / `intelligence` → `storage` → 发出 `qr://updated` 事件 → 前端重新拉取视图。保存设置后由调度器立即补跑一轮。
 
 ```
 QuotaRadar/
 ├─ src/                         Vue 3 + TS 前端
-│  ├─ views/                    Overview / Planner / Intel / Settings
-│  ├─ components/               ProgressBar / LineChart / MultiLineChart（自绘 SVG）
-│  └─ api.ts / types.ts / format.ts / style.css
+│  ├─ views/                    Overview / PoolDetail（从总览点入）/ Planner / Intel / Settings
+│  ├─ components/               ProgressBar / LineChart / MultiLineChart（自绘 SVG）/ IntelAlert / Icon（SVG 图标）
+│  │  ├─ chartMath.ts           两个图表共用的纯计算（时间域、Y 轴、时间刻度、采样缺口、按日汇总、跨周期取值、悬停取值与提示框定位）+ 单测
+│  │  ├─ useChartHover.ts       两个图表共用的悬停定位
+│  │  └─ chartWidth.ts          图表宽度自适应（按容器实际宽度设置 viewBox）
+│  ├─ assets/fonts/             本地 VDSans / VDSerif 字体（OFL）
+│  └─ api.ts / types.ts / format.ts / present.ts（额度池展示辅助）/ style.css
 ├─ src-tauri/                   Rust 后端（Tauri 2）
 │  └─ src/
 │     ├─ providers/             codex.rs（app-server）、agy.rs（官方 CLI / 手动 / 模拟）
@@ -168,9 +184,14 @@ QuotaRadar/
 │     ├─ intelligence/          tokenusage.rs 适配器
 │     ├─ storage.rs             SQLite
 │     ├─ scheduler.rs           后台调度 + 通知
-│     ├─ engine.rs              状态、采集周期、视图组装
+│     ├─ engine.rs              状态、采集周期（含失败退避）、视图组装（含「近 N 天」跨周期历史）
+│     ├─ autostart.rs           开机自启（当前用户 Run 项，以设置为准）
+│     ├─ local_time.rs          本地时间格式化（事件详情 / 日志）
+│     ├─ log.rs                 滚动文件日志
 │     └─ commands.rs / lib.rs   Tauri 命令、托盘、窗口事件
 ├─ docs/RESEARCH.md             技术调研与实测记录
+├─ docs/design/                 设计稿、字体与改造前后截图
+├─ docs/brand/                  品牌图标源文件与旧图标
 └─ docs/screenshots/            README 截图
 ```
 
@@ -179,8 +200,9 @@ QuotaRadar/
 - AGY 真实采集依赖本机已登录的 agy CLI（≥ 1.5.22）；满额窗口可能不提供重置时间，此时该窗口不计算计划偏差。
 - 系统通知在未安装的绿色 exe 下可能受 Windows AUMID 限制，应用内未读角标与告警始终可用。
 - 预计耗尽时间在历史跨度不足 1 小时时显示「历史数据不足」。
-- 只保留最近 60 天采样；`nerfwatch` 等其他公开接口未接入。
+- 只保留最近 60 天采样与最近一年的重置 / 异常事件；`nerfwatch` 等其他公开接口未接入。
 - 窗口关闭后隐藏到托盘继续后台调度；从托盘菜单「退出 QuotaRadar」才会真正结束进程。
+- 额度只在程序运行时采集：官方接口不提供历史额度，程序未运行、电脑睡眠期间的用量无法回填，规划图把这些时段标为「未采集」。需要完整曲线时请保持后台运行（可在设置中开启开机自启）。
 - 本项目为 Demo，只提供 Windows 安装包（NSIS / MSI），不含自动更新、MCP Server、云同步。
 - 资源占用实测（Windows 11，空闲）：Rust 主进程约 30 MB；连同 WebView2 子进程合计工作集约 490–540 MB，私有内存约 250 MB。WebView2 是主要占用来源。
 

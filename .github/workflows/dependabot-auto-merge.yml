@@ -11,6 +11,8 @@ permissions:
   actions: read
 
 jobs:
+  # 只自动合并「minor / patch 分组」的 Dependabot PR；major 分组与安全更新 PR 不匹配，留给人工处理。
+  # 判定是失败关闭的：分支名识别不出分组就不合并。
   auto-merge:
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
@@ -31,8 +33,16 @@ jobs:
           fi
           author=$(gh pr view "$pr" --repo "$REPO" --json author --jq '.author.login')
           head=$(gh pr view "$pr" --repo "$REPO" --json headRefName --jq '.headRefName')
-          if [ "$author" != "app/dependabot" ] || [ "${head#dependabot/}" = "$head" ]; then
-            echo "PR #$pr ($author, $head) is not a Dependabot PR, skipping"
+          # Dependabot 的作者登录名为 dependabot[bot]
+          case "$author" in
+            'dependabot[bot]'|'app/dependabot') ;;
+            *)
+              echo "PR #$pr (author $author) is not a Dependabot PR, skipping"
+              exit 0
+              ;;
+          esac
+          if [[ "$head" != dependabot/*/*minor-patch* ]]; then
+            echo "PR #$pr (branch $head) is not a grouped minor/patch update, leaving for manual review"
             exit 0
           fi
           gh pr merge "$pr" --repo "$REPO" --merge --delete-branch

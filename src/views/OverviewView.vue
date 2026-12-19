@@ -1,62 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { Dashboard, PoolView, WindowView } from '../types';
+import type { Dashboard, IntelReadPayload } from '../types';
 import ProgressBar from '../components/ProgressBar.vue';
 import Icon from '../components/Icon.vue';
-import {
-  fmtDateTime,
-  fmtShortDateTime,
-  fmtBeijingShort,
-  fmtDuration,
-  statusLabel,
-  statusHint,
-  platformLabel,
-} from '../format';
+import IntelAlert from '../components/IntelAlert.vue';
+import { fmtBeijingShort, statusLabel, statusHint } from '../format';
+import { barPlan, barTone, deviationText, pctNumber, ratioPctText, ratioTooltip, resetText, sourceShort, sourceTone, statusTone } from '../present';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
 const emit = defineEmits<{
   (e: 'refresh'): void;
   (e: 'go', tab: string): void;
   (e: 'detail', target: { poolId: string; windowKind: string }): void;
+  (e: 'read', payload: IntelReadPayload): void;
 }>();
-
-function statusTone(s: string): 'ok' | 'info' | 'warn' | 'bad' {
-  return s === 'on_track' ? 'ok' : s === 'under' ? 'info' : s === 'fast' ? 'warn' : 'bad';
-}
-function sourceShort(pool: PoolView): string {
-  return pool.snapshot.source === 'codex-app-server' || pool.snapshot.source === 'agy-cli' ? '真实采集' : pool.snapshot.source === 'manual' ? '手动输入' : '模拟数据';
-}
-function sourceTone(pool: PoolView): 'ok' | 'info' | 'warn' | 'err' {
-  if (pool.data_status === 'error_stale') return 'err';
-  if (pool.data_status === 'stale' || pool.data_status === 'stale_manual' || pool.data_status === 'mock') return 'warn';
-  if (pool.data_status === 'manual') return 'info';
-  return 'ok';
-}
-
-function pctNumber(wv: WindowView): string {
-  const v = wv.eval ? wv.eval.actual_remaining : wv.window.remaining_percent;
-  return String(Math.round(v));
-}
-function deviationText(wv: WindowView): string {
-  if (!wv.eval) return '';
-  const d = wv.eval.deviation;
-  return `${d >= 0 ? '比计划多' : '比计划少'} ${Math.abs(d).toFixed(1)} pp`;
-}
-function resetText(wv: WindowView): string {
-  if (!wv.window.resets_at) return '缺少重置时间';
-  return `${fmtDuration(wv.window.resets_at - props.now)}后重置`;
-}
-function barPlan(wv: WindowView): number | null {
-  return wv.eval && !wv.eval.window_ended ? wv.eval.plan_remaining : null;
-}
-function barTone(wv: WindowView): 'ok' | 'warn' | 'bad' | 'muted' | 'info' {
-  return wv.eval && !wv.eval.window_ended ? statusTone(wv.eval.status) : 'muted';
-}
-
-// 公告提醒优先展示周额度（较长周期）的重置时间，缺失时退回第一个窗口
-function alertWindow(pool: PoolView): WindowView | undefined {
-  return pool.windows.find((w) => w.window.kind === 'weekly') ?? pool.windows[0];
-}
 
 const pools = computed(() => props.dashboard.pools);
 const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'error_stale' || p.data_status === 'stale'));
@@ -65,7 +22,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
 <template>
   <div>
     <!-- 采集异常提示 -->
-    <div v-if="hasErrors" class="notice error slim" style="margin-bottom: 8px">
+    <div v-if="hasErrors" class="notice error slim overview-error-notice">
       <div class="body">
         <div class="notice-title">部分额度数据不是最新的</div>
         <div class="notice-text">下方标有“数据已过期 / 采集失败”的额度池显示的是上一次成功采集的数据，不代表额度耗尽；详情可在额度详情页或设置中查看。</div>
@@ -96,21 +53,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
         </div>
 
         <!-- 官方重置公告提醒 -->
-        <div v-if="pool.intel_alert" class="notice slim intel-alert">
-          <div class="body">
-            <div class="notice-title">检测到 {{ platformLabel(pool.snapshot.platform) }} 重置相关公告（{{ fmtShortDateTime(pool.intel_alert.posted_at) }} 发布）</div>
-            <div class="notice-text">{{ pool.intel_alert.title }}。{{ pool.intel_alert.summary }}</div>
-            <div class="notice-text">
-              正常重置时间：<b>{{ alertWindow(pool)?.window.resets_at ? fmtDateTime(alertWindow(pool)!.window.resets_at) : '未知' }}</b>
-              <template v-if="alertWindow(pool)?.eval?.temp_boost"> · <b>已启用临时加速消耗策略</b>（应急储备 {{ alertWindow(pool)!.eval!.reserve_percent }}% 仍保留）</template>
-              · 请核实公告是否覆盖当前账户，不要因此把额度耗尽。
-            </div>
-            <div class="notice-actions">
-              <button class="btn sm" @click="emit('go', 'intel')">查看情报</button>
-              <button class="btn sm" @click="emit('go', 'settings')">调整策略</button>
-            </div>
-          </div>
-        </div>
+        <IntelAlert :pool="pool" @go="(t) => emit('go', t)" @read="(p) => emit('read', p)" />
 
         <div class="windows">
           <button
@@ -126,7 +69,18 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
               <Icon name="arrow-right" :size="15" class="w-arrow" />
             </span>
 
-            <span class="w-num">{{ pctNumber(wv) }}<span class="w-unit">%</span></span>
+            <span class="w-num-row">
+              <span class="w-num">{{ pctNumber(wv) }}<span class="w-unit">%</span></span>
+              <!-- 5 小时卡片内展示与周额度的换算估算（仅真实采集且样本足够时；悬停看采样依据与周期波动） -->
+              <span
+                v-if="wv.window.kind === 'short' && pool.ratio_estimate"
+                class="w-ratio"
+                :title="ratioTooltip(pool.ratio_estimate)"
+              >
+                <span class="w-ratio-label">1 个完整 5 小时额度</span>
+                <span class="w-ratio-val">≈ {{ ratioPctText(pool.ratio_estimate) }} 周额度</span>
+              </span>
+            </span>
 
             <ProgressBar
               :remaining="wv.window.remaining_percent"
@@ -141,12 +95,12 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
                 <span class="status muted">周期已结束 · 等待新数据</span>
               </template>
               <template v-else-if="wv.eval">
-                <span class="status" :class="statusTone(wv.eval.status)" :title="statusHint(wv.eval.status)">
+                <span class="status" :class="statusTone(wv.eval.status)" :title="statusHint(wv.eval.status, wv.eval)">
                   <i class="dot" :class="statusTone(wv.eval.status)"></i>{{ statusLabel(wv.eval.status) }}
                 </span>
                 <span class="fact">{{ deviationText(wv) }}</span>
                 <span class="vsep"></span>
-                <span class="fact">{{ resetText(wv) }}</span>
+                <span class="fact">{{ resetText(wv, now) }}</span>
                 <span v-if="wv.window.resets_at" class="fact reset-at">北京时间 {{ fmtBeijingShort(wv.window.resets_at) }}</span>
                 <span v-if="wv.eval.temp_boost" class="fact boost">临时加速中</span>
               </template>

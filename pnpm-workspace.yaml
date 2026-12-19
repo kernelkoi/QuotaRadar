@@ -1,0 +1,4 @@
+# pnpm 设置（pnpm 10+ 从本文件读取，不再读 package.json 的 pnpm 字段）。CI 与本地统一使用 pnpm 10+。
+# 默认不执行任何依赖的安装脚本（postinstall 等），避免被供应链投裹的包在安装阶段执行代码；
+# 目前依赖树里没有任何包需要安装脚本。将来确有需要时，按包名加入下方列表。
+onlyBuiltDependencies: []

@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
         with:
-          version: 9
+          version: 10
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -37,7 +37,7 @@ jobs:
             Windows 安装包（x64）：下载 `QuotaRadar_*_x64-setup.exe`（NSIS）或 `QuotaRadar_*_x64_en-US.msi` 安装即可。
 
             - 安装包未做代码签名，首次运行若出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」。
-            - 真实额度采集需本机已安装并登录 `codex` / `agy` CLI；否则可在设置中使用手动或模拟模式。
+            - 真实额度采集需本机已安装并登录 `codex` / `agy` CLI；Antigravity 也可在设置中改用手动输入或模拟数据（Codex 仅支持真实采集）。
             - 目前仅提供 Windows 版本。
           releaseDraft: false
           prerelease: false

@@ -39,17 +39,6 @@ impl AnomalyKind {
     pub fn notify(&self) -> bool {
         !matches!(self, AnomalyKind::NormalReset)
     }
-    #[allow(dead_code)]
-    pub fn label(&self) -> &'static str {
-        match self {
-            AnomalyKind::NormalReset => "正常重置",
-            AnomalyKind::EarlyReset => "疑似提前重置",
-            AnomalyKind::PartialRecovery => "部分额度恢复",
-            AnomalyKind::ResetTimeChanged => "重置时间变化",
-            AnomalyKind::QuotaRuleChange => "额度规则变化",
-            AnomalyKind::AccountSwitch => "账户切换",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -68,30 +57,9 @@ pub struct Anomaly {
     pub detail: String,
 }
 
+/// 事件详情里的时间按本地时区格式化，与界面其余部分（前端按本地时区渲染）一致。
 fn fmt_ts(ts: Option<i64>) -> String {
-    match ts {
-        Some(t) => {
-            // 轻量 UTC 格式化：YYYY-MM-DD HH:MM UTC
-            let days = t.div_euclid(86400);
-            let secs = t.rem_euclid(86400);
-            let (y, m, d) = civil_from_days(days);
-            format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", secs / 3600, (secs % 3600) / 60)
-        }
-        None => "未知".into(),
-    }
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    ts.map(crate::local_time::fmt_local_minute).unwrap_or_else(|| "未知".into())
 }
 
 /// 纯函数：对比同平台/额度池/窗口的前后两次状态，判定是否出现重置或异常恢复。
@@ -243,8 +211,7 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
     for w in &snap.windows {
         let key = pending_key(&snap.platform, &snap.pool_id, &w.kind);
         let pending: Option<Pending> = store.get_kv(&key).and_then(|s| serde_json::from_str(&s).ok());
-        let history = store.samples(&snap.platform, &snap.pool_id, &w.kind, now - 60 * 86400);
-        let last = history.iter().rev().find(|s| s.captured_at < snap.captured_at);
+        let prev = store.last_sample_before(&snap.platform, &snap.pool_id, &w.kind, now - 60 * 86400, snap.captured_at);
 
         if let Some(p) = pending {
             let same_resets = match (p.observed_resets_at, w.resets_at) {
@@ -273,10 +240,8 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
             // 未被确认：视为接口抖动，丢弃；继续按常规比较（可能与 last 相同，不产生事件）
         }
 
-        let Some(prev) = last else { continue };
-        if (prev.captured_at - snap.captured_at).abs() < 1 {
-            continue;
-        }
+        // 上一次采样严格早于本次（last_sample_before 已保证），无需再防同一秒的重复比较
+        let Some(prev) = prev else { continue };
         let prev_state = WindowState {
             remaining: prev.remaining_percent,
             resets_at: prev.resets_at,
@@ -468,6 +433,14 @@ mod tests {
         assert!(a4.events[0].notify);
         assert!(a4.events[0].title.contains("已二次采样确认"));
         assert!(!a4.needs_recheck);
+    }
+
+    #[test]
+    fn event_detail_timestamps_are_local() {
+        // 详情文本走统一的本地时间格式化（见 local_time），不再输出 UTC
+        assert_eq!(fmt_ts(Some(0)), crate::local_time::fmt_local_minute(0));
+        assert_eq!(fmt_ts(Some(1_797_400_000)), crate::local_time::fmt_local_minute(1_797_400_000));
+        assert_eq!(fmt_ts(None), "未知");
     }
 
     #[test]

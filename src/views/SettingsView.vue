@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import type { Dashboard, PlanConfig, Settings } from '../types';
 import { api } from '../api';
 import { toLocalInput, fromLocalInput, clamp, fmtShortDateTime } from '../format';
+import { sourceShortOf, sourceToneOf } from '../present';
+import type { Tone } from '../present';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
 const emit = defineEmits<{ (e: 'refresh'): void }>();
@@ -32,38 +34,69 @@ function clone<T>(v: T): T {
 }
 
 const local = reactive<Settings>(clone(props.dashboard.settings));
-const dirty = ref(false);
 const saving = ref(false);
 const toast = ref('');
-let ready = false;
 let toastTimer: number | undefined;
+// 最近一次与后端同步（或自动预置）后的表单快照；当前表单与之不同即为「有未保存的修改」。
+// 用快照比较而不是深度监听 local：自动补默认策略这类程序性写入只要同步刷新快照就不会被误判为用户修改。
+// 初值取表单创建时的内容：表单由已加载的设置克隆而来，一开始必然是干净的。
+let baseline = JSON.stringify(local);
+const dirty = computed(() => JSON.stringify(local) !== baseline);
 
 function showToast(msg: string) {
   toast.value = msg;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => (toast.value = ''), 2400);
 }
+onUnmounted(() => {
+  if (toastTimer) window.clearTimeout(toastTimer);
+});
 
-function ensurePlans() {
-  for (const p of props.dashboard.pools) {
-    const id = p.snapshot.pool_id;
-    if (!local.plans[id]) {
-      local.plans[id] = clone(p.windows[0]?.plan ?? defaultPlan());
-    }
+interface EditingPlan {
+  id: string;
+  label: string;
+  platform: string;
+  source: string;
+  tone: Tone;
+}
+
+const editingPlans = computed<EditingPlan[]>(() => {
+  const list: EditingPlan[] = props.dashboard.pools.map((p) => ({
+    id: p.snapshot.pool_id,
+    label: p.snapshot.pool_label,
+    platform: p.snapshot.platform,
+    source: sourceShortOf(p.snapshot.source),
+    tone: sourceToneOf(p.snapshot.source),
+  }));
+  // 手动 / 模拟模式下尚未采集的占位池，也允许提前配置策略
+  if (local.agy_mode === 'manual' && !list.some((x) => x.id === 'agy:default')) {
+    list.push({ id: 'agy:default', label: 'Antigravity', platform: 'agy', source: '手动输入（尚未填写数据）', tone: 'info' });
+  }
+  if (local.agy_mode === 'mock' && !list.some((x) => x.id === 'agy:mock')) {
+    list.push({ id: 'agy:mock', label: 'Antigravity', platform: 'agy', source: '模拟数据', tone: 'warn' });
+  }
+  return list;
+});
+
+/** 当前设置页会渲染的全部额度池 id（含占位池） */
+function editingIds(): string[] {
+  return editingPlans.value.map((p) => p.id);
+}
+
+/** 为尚无策略的额度池补默认：已采集的池沿用其当前策略，其余用默认模板 */
+function ensurePlans(ids: string[]) {
+  for (const id of ids) {
+    if (local.plans[id]) continue;
+    const pool = props.dashboard.pools.find((p) => p.snapshot.pool_id === id);
+    local.plans[id] = pool ? clone(pool.windows[0]?.plan ?? defaultPlan()) : defaultPlan();
   }
 }
 
+/** 用后端返回的设置重置表单（首次加载、保存成功、放弃修改） */
 function syncFrom(s: Settings) {
-  ready = false;
   Object.assign(local, clone(s));
-  ensurePlans();
-  // 预置尚未采集的 AGY 策略，避免渲染时改写导致误判为“有未保存修改”
-  if (local.agy_mode === 'manual' && !local.plans['agy:default']) local.plans['agy:default'] = defaultPlan();
-  if (local.agy_mode === 'mock' && !local.plans['agy:mock']) local.plans['agy:mock'] = defaultPlan();
-  dirty.value = false;
-  nextTick(() => {
-    ready = true;
-  });
+  ensurePlans(editingIds());
+  baseline = JSON.stringify(local);
 }
 
 // 首次与外部（如托盘刷新）更新时同步；有未保存修改时不覆盖
@@ -74,46 +107,22 @@ watch(
   },
   { immediate: true, deep: true }
 );
+
+// 为新出现的额度池（含切到手动 / 模拟后的占位池）补默认策略。这是自动预置而非用户修改：
+// 原本干净的表单保持干净，原本有改动的继续保留改动
 watch(
-  () => props.dashboard.pools.map((p) => p.snapshot.pool_id),
+  editingIds,
   (ids) => {
-    // 仅为新出现的额度池补默认策略；这属于自动预置而非用户修改，不应标记为“有未保存的修改”
     if (!ids.some((id) => !local.plans[id])) return;
-    const wasReady = ready;
-    ready = false;
-    ensurePlans();
-    if (wasReady) nextTick(() => (ready = true));
+    const wasDirty = dirty.value;
+    ensurePlans(ids);
+    if (!wasDirty) baseline = JSON.stringify(local);
   },
   { immediate: true }
 );
 
-watch(
-  local,
-  () => {
-    if (ready && !saving.value) dirty.value = true;
-  },
-  { deep: true }
-);
-
-const editingPlans = computed(() => {
-  const list = props.dashboard.pools.map((p) => ({
-    id: p.snapshot.pool_id,
-    label: p.snapshot.pool_label,
-    platform: p.snapshot.platform,
-    source:
-      p.snapshot.source === 'codex-app-server' || p.snapshot.source === 'agy-cli' ? '真实采集' : p.snapshot.source === 'manual' ? '手动输入' : '模拟数据',
-  }));
-  if (local.agy_mode === 'manual' && !list.some((x) => x.id === 'agy:default')) {
-    list.push({ id: 'agy:default', label: 'Antigravity', platform: 'agy', source: '手动输入（尚未填写数据）' });
-  }
-  if (local.agy_mode === 'mock' && !list.some((x) => x.id === 'agy:mock')) {
-    list.push({ id: 'agy:mock', label: 'Antigravity', platform: 'agy', source: '模拟数据' });
-  }
-  return list;
-});
-
+/** 纯读取：缺失的策略已由上方 watch 在渲染前补齐，这里不在渲染过程中写响应式状态 */
 function planOf(id: string): PlanConfig {
-  if (!local.plans[id]) local.plans[id] = defaultPlan();
   return local.plans[id];
 }
 
@@ -137,8 +146,8 @@ function sanitizeForSave(): Settings {
   s.refresh_intel_minutes = clamp(Math.round(Number(s.refresh_intel_minutes) || 5), 5, 240);
   s.agy_manual.short_remaining_percent = numOrNull(s.agy_manual.short_remaining_percent);
   s.agy_manual.weekly_remaining_percent = numOrNull(s.agy_manual.weekly_remaining_percent);
-  s.agy_manual.short_window_minutes = numOrNull(s.agy_manual.short_window_minutes) ?? 300;
-  s.agy_manual.weekly_window_minutes = numOrNull(s.agy_manual.weekly_window_minutes) ?? 10080;
+  s.agy_manual.short_window_minutes = clamp(Math.round(numOrNull(s.agy_manual.short_window_minutes) ?? 300), 1, 43200);
+  s.agy_manual.weekly_window_minutes = clamp(Math.round(numOrNull(s.agy_manual.weekly_window_minutes) ?? 10080), 1, 43200);
   s.agy_manual.short_resets_at = numOrNull(s.agy_manual.short_resets_at);
   s.agy_manual.weekly_resets_at = numOrNull(s.agy_manual.weekly_resets_at);
   if (s.agy_manual.short_remaining_percent !== null) s.agy_manual.short_remaining_percent = clamp(s.agy_manual.short_remaining_percent, 0, 100);
@@ -169,25 +178,15 @@ async function save() {
 }
 
 function resetLocal() {
-  api.dashboard().then((d) => {
-    syncFrom(d.settings);
+  // 只取回设置，不必为此拉取整份 dashboard
+  api.settings().then((s) => {
+    syncFrom(s);
     showToast('已恢复为已保存的设置');
-  });
+  }).catch((e) => showToast('恢复失败：' + String(e)));
 }
 
-// 主题由右上角按钮即时切换；即使本页有未保存修改，也让草稿同步最新主题，避免保存时覆盖
-watch(
-  () => props.dashboard.settings.theme,
-  (t) => {
-    if (local.theme === t) return;
-    const prev = saving.value;
-    saving.value = true;
-    local.theme = t;
-    nextTick(() => {
-      saving.value = prev;
-    });
-  }
-);
+// 主题由右上角按钮即时切换（set_theme 独立保存）。后端保存整份设置时会保留已存储的主题，
+// 表单里的 theme 只是原样带回去的副本，不需要跟随同步。
 
 function fillAgyNow(kind: 'short' | 'weekly') {
   // 便捷：把重置时间设为当前时间 + 一个周期
@@ -197,7 +196,7 @@ function fillAgyNow(kind: 'short' | 'weekly') {
   else local.agy_manual.weekly_resets_at = t;
 }
 
-async function togglePoolBoost(id: string) {
+function togglePoolBoost(id: string) {
   const plan = planOf(id);
   plan.temp_boost = !plan.temp_boost;
 }
@@ -206,7 +205,7 @@ function providerLabel(p: string) {
   return p === 'codex' ? 'Codex' : 'Antigravity';
 }
 function providerStateText(s: string) {
-  return s === 'ok' ? '正常' : s === 'error' ? '采集失败' : s === 'disabled' ? '已关闭' : s === 'unconfigured' ? '未配置' : s;
+  return s === 'ok' ? '正常' : s === 'error' ? '采集失败' : s === 'disabled' ? '已关闭' : s === 'unconfigured' ? '未配置' : s === 'idle' ? '等待采集' : s;
 }
 function providerDot(s: string) {
   return s === 'ok' ? 'ok' : s === 'error' ? 'err' : s === 'disabled' ? '' : 'warn';
@@ -247,9 +246,19 @@ function providerDot(s: string) {
                 <span class="unit">分钟</span>
               </div>
             </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">开机自动启动</div>
+                <div class="row-desc">登录 Windows 后在后台启动 QuotaRadar 并驻留系统托盘（不弹出窗口）。额度只在程序运行时采集，开启后历史曲线不会因为忘记打开程序而出现空档。</div>
+              </div>
+              <button class="switch" :class="{ on: local.autostart }" role="switch" :aria-checked="local.autostart" aria-label="开机自动启动" @click="local.autostart = !local.autostart"></button>
+            </div>
             <div v-for="rt in dashboard.runtime.providers" :key="rt.platform" class="provider-status">
               <span class="dot" :class="providerDot(rt.state)"></span>
-              <span>{{ providerLabel(rt.platform) }} 状态：{{ providerStateText(rt.state) }}<template v-if="rt.last_success_at"> · 最近成功 {{ fmtShortDateTime(rt.last_success_at) }}</template><template v-if="rt.message"> · {{ rt.message }}</template></span>
+              <span>
+                {{ providerLabel(rt.platform) }} 状态：{{ providerStateText(rt.state) }}<template v-if="rt.last_success_at"> · 最近成功 {{ fmtShortDateTime(rt.last_success_at) }}</template><template v-if="rt.message"> · {{ rt.message }}</template>
+                <template v-if="rt.next_retry_at"> · 连续失败，{{ fmtShortDateTime(rt.next_retry_at) }} 起自动重试（立即刷新不受限制）</template>
+              </span>
             </div>
           </section>
 
@@ -279,7 +288,7 @@ function providerDot(s: string) {
             <div class="note-inline">
               出于安全考虑，QuotaRadar 不读取 Antigravity 的本地登录凭证 / keyring，也不调用其内部接口。官方 CLI 采集只调用 agy 自带的只读 <code>usage --json</code> 命令（需 agy ≥ 1.5.22 并已登录）。
             </div>
-            <div v-if="local.agy_mode === 'cli'" class="note-text" style="margin-top: 10px">
+            <div v-if="local.agy_mode === 'cli'" class="note-text note-gap">
               自动查找 PATH 中的 <code>agy</code> 或 <code>%LOCALAPPDATA%\magpie-agy-cli\agy.exe</code>（可用环境变量 <code>ANTIGRAVITY_CLI_PATH</code> 指定）。返回的每个模型组（Gemini Models、Claude and GPT models）作为独立额度池，各自包含 5 小时与周额度；满额窗口可能没有重置时间。
             </div>
 
@@ -293,7 +302,7 @@ function providerDot(s: string) {
                   </label>
                   <label class="field">
                     <span>窗口时长（分钟）</span>
-                    <input class="input num" type="number" min="1" aria-label="短周期窗口时长（分钟）" v-model.number="local.agy_manual.short_window_minutes" />
+                    <input class="input num" type="number" min="1" max="43200" aria-label="短周期窗口时长（分钟）" v-model.number="local.agy_manual.short_window_minutes" />
                   </label>
                   <label class="field grow">
                     <span>重置时间</span>
@@ -311,7 +320,7 @@ function providerDot(s: string) {
                   </label>
                   <label class="field">
                     <span>窗口时长（分钟）</span>
-                    <input class="input num" type="number" min="1" aria-label="周额度窗口时长（分钟）" v-model.number="local.agy_manual.weekly_window_minutes" />
+                    <input class="input num" type="number" min="1" max="43200" aria-label="周额度窗口时长（分钟）" v-model.number="local.agy_manual.weekly_window_minutes" />
                   </label>
                   <label class="field grow">
                     <span>重置时间</span>
@@ -322,7 +331,7 @@ function providerDot(s: string) {
               </div>
               <div class="note-text">保存后立即按手动数据计算计划；若重置时间已过，卡片会标记“手动数据已过期”而不是当作额度耗尽。</div>
             </template>
-            <div v-else-if="local.agy_mode === 'mock'" class="note-text" style="margin-top: 10px">
+            <div v-else-if="local.agy_mode === 'mock'" class="note-text note-gap">
               模拟数据随真实时间推进（短周期 5 小时 / 周额度 7 天），卡片与规划页均会显示“模拟数据”标记。
             </div>
           </section>
@@ -372,7 +381,7 @@ function providerDot(s: string) {
             <div v-for="p in editingPlans" :key="p.id" class="plan-edit">
               <div class="plan-edit-head">
                 <span class="plan-edit-name">{{ p.label }}</span>
-                <span class="source-text" :class="p.source === '模拟数据' ? 'warn' : p.source === '手动输入' ? 'info' : 'ok'">{{ p.source }}</span>
+                <span class="source-text" :class="p.tone">{{ p.source }}</span>
                 <div class="spacer"></div>
                 <div class="seg">
                   <button :class="{ on: planOf(p.id).mode === 'front_loaded' }" :aria-pressed="planOf(p.id).mode === 'front_loaded'" @click="planOf(p.id).mode = 'front_loaded'">前置消耗</button>

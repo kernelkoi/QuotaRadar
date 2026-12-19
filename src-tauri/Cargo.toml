@@ -7,7 +7,8 @@ license = "MIT"
 
 [lib]
 name = "quotaradar_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# 仅桌面端：staticlib / cdylib 只用于移动端，保留会多出一次带 LTO 的 DLL 链接
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -16,11 +17,16 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
+# 开机自启（登录后驻留托盘继续采集）：只写当前用户的 HKCU Run 项；windows-registry 用于启动时核对已登记的启动命令
+auto-launch = "0.6"
+windows-registry = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process"] }
+# 已由 reqwest 间接引入；这里只为事件详情按本地时区格式化时间，不新增需要编译的 crate
+time = { version = "0.3", features = ["local-offset"] }
 
 [profile.release]
 opt-level = "s"

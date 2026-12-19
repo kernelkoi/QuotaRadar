@@ -1,0 +1,121 @@
+// 额度池 / 窗口的展示辅助：来源文案、状态色与摘要数值。
+// App、Overview、PoolDetail、Planner、Settings 共用，避免各视图各写一份。
+// 显式 .ts 扩展名：pnpm test 由 Node 直接加载本模块，需能解析相对导入
+import { fmtDuration } from './format.ts';
+import type { PoolView, RatioEstimate, WindowView } from './types';
+
+/** 标签色（含数据来源用的 muted / err） */
+export type Tone = StatusTone | 'muted' | 'err';
+
+/** 计划状态标签色 */
+export type StatusTone = 'ok' | 'info' | 'warn' | 'bad';
+
+/** 额度条颜色（ProgressBar 的 tone 取值） */
+export type BarTone = StatusTone | 'muted' | 'info';
+
+/** 数据来源短标签：真实采集 / 手动输入 / 模拟数据 */
+export function sourceShortOf(source: string): string {
+  return source === 'codex-app-server' || source === 'agy-cli' ? '真实采集' : source === 'manual' ? '手动输入' : '模拟数据';
+}
+
+export function sourceShort(pool: PoolView): string {
+  return sourceShortOf(pool.snapshot.source);
+}
+
+/** 数据状态标签色：采集失败 → 红，过期 / 模拟 → 黄，手动 → 蓝，其余 → 绿 */
+export function sourceTone(pool: PoolView): Tone {
+  const s = pool.data_status;
+  if (s === 'error_stale') return 'err';
+  if (s === 'stale' || s === 'stale_manual' || s === 'mock') return 'warn';
+  if (s === 'manual') return 'info';
+  return 'ok';
+}
+
+/** 仅按来源判断的标签色（不看数据状态） */
+export function sourceToneOf(source: string): 'ok' | 'info' | 'warn' {
+  return source === 'mock' ? 'warn' : source === 'manual' ? 'info' : 'ok';
+}
+
+/** 计划状态（符合 / 偏慢 / 偏快 / 过快）标签色 */
+export function statusTone(status: string): StatusTone {
+  return status === 'on_track' ? 'ok' : status === 'under' ? 'info' : status === 'fast' ? 'warn' : 'bad';
+}
+
+/** 短周期窗口（不足 24 小时） */
+export function isShortWindow(minutes: number | null | undefined): boolean {
+  return minutes !== null && minutes !== undefined && minutes < 1440;
+}
+
+/** 额度卡与详情页的大数字：取整的剩余百分比 */
+export function pctNumber(wv: WindowView): string {
+  const v = wv.eval ? wv.eval.actual_remaining : wv.window.remaining_percent;
+  return String(Math.round(v));
+}
+
+/** 相对计划的偏差文案（百分点） */
+export function deviationText(wv: WindowView): string {
+  if (!wv.eval) return '';
+  const d = wv.eval.deviation;
+  return `${d >= 0 ? '比计划多' : '比计划少'} ${Math.abs(d).toFixed(1)} pp`;
+}
+
+/** 相对计划的偏差方向文案；缺失时为空串 */
+export function deviationDirText(deviation: number | null): string {
+  if (deviation === null) return '';
+  if (Math.abs(deviation) < 0.05) return '与计划一致';
+  return deviation > 0 ? '比计划多' : '比计划少';
+}
+
+/** 额度条上的计划剩余标记位置；周期已结束或无法评估时不显示 */
+export function barPlan(wv: WindowView): number | null {
+  return wv.eval && !wv.eval.window_ended ? wv.eval.plan_remaining : null;
+}
+
+/** 额度条颜色 */
+export function barTone(wv: WindowView): BarTone {
+  return wv.eval && !wv.eval.window_ended ? statusTone(wv.eval.status) : 'muted';
+}
+
+/** 应急储备比例 */
+export function barReserve(wv: WindowView): number {
+  return wv.eval ? wv.eval.reserve_percent : wv.plan.reserve_percent;
+}
+
+/** 距重置的倒计时文案 */
+export function resetText(wv: WindowView, now: number): string {
+  if (!wv.window.resets_at) return '缺少重置时间';
+  return `${fmtDuration(wv.window.resets_at - now)}后重置`;
+}
+
+function ratioDays(r: RatioEstimate): number {
+  return Math.max(1, Math.round((r.last_at - r.first_at) / 86400));
+}
+
+function ratioWindowsPerWeek(r: RatioEstimate): number {
+  return r.ratio > 0 ? 1 / r.ratio : 0;
+}
+
+function ratioRangeSuffix(r: RatioEstimate): string {
+  if (r.cycle_min_ratio === null || r.cycle_max_ratio === null) return '';
+  return ` · 各 5 小时周期 ${(r.cycle_min_ratio * 100).toFixed(1)}%–${(r.cycle_max_ratio * 100).toFixed(1)}%`;
+}
+
+/** 「5 小时额度 ↔ 周额度」换算主文案：1 个完整 5 小时额度 ≈ X% 周额度（约 Y 个/周） */
+export function ratioMainText(r: RatioEstimate): string {
+  return `1 个完整 5 小时额度 ≈ ${(r.ratio * 100).toFixed(1)}% 周额度 · 约 ${ratioWindowsPerWeek(r).toFixed(1)} 个/周`;
+}
+
+/** 换算估算的依据说明：采样天数与各 5 小时周期的波动范围 */
+export function ratioBasisText(r: RatioEstimate): string {
+  return `按本机 ${ratioDays(r)} 天历史采样估算${ratioRangeSuffix(r)}`;
+}
+
+/** 总览 5 小时卡片内换算的百分比文案：15.7% */
+export function ratioPctText(r: RatioEstimate): string {
+  return `${(r.ratio * 100).toFixed(1)}%`;
+}
+
+/** 总览 5 小时卡片内换算的悬停提示：采样依据 + 约多少个 5 小时窗口/周 + 周期波动范围 */
+export function ratioTooltip(r: RatioEstimate): string {
+  return `按本机 ${ratioDays(r)} 天历史采样估算 · 约 ${ratioWindowsPerWeek(r).toFixed(1)} 个/周${ratioRangeSuffix(r)}`;
+}

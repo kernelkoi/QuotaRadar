@@ -108,6 +108,13 @@ export interface IntelItem {
   is_read: boolean;
 }
 
+/** 标记已读后的回传：标记范围（uid 优先，否则按 platform，均为 null 表示全部）与最新未读数 */
+export interface IntelReadPayload {
+  uid: string | null;
+  platform: string | null;
+  unread: number;
+}
+
 export interface EventItem {
   id: number;
   platform: string;
@@ -119,6 +126,20 @@ export interface EventItem {
   detail: string;
 }
 
+/** 由本机历史采样估算的「5 小时额度 ↔ 周额度」换算（非官方数据） */
+export interface RatioEstimate {
+  /** 每消耗 1 个百分点的 5 小时额度对应消耗多少个百分点周额度（1 个完整 5 小时额度 ≈ ratio × 100% 周额度） */
+  ratio: number;
+  short_span_pp: number;
+  weekly_span_pp: number;
+  interval_count: number;
+  first_at: number;
+  last_at: number;
+  /** 各 5 小时周期分别估算的比值范围（至少 2 个用量足够的周期时给出） */
+  cycle_min_ratio: number | null;
+  cycle_max_ratio: number | null;
+}
+
 export interface PoolView {
   snapshot: PoolSnapshot;
   source_label: string;
@@ -126,6 +147,7 @@ export interface PoolView {
   data_status_text: string;
   windows: WindowView[];
   intel_alert: IntelItem | null;
+  ratio_estimate: RatioEstimate | null;
 }
 
 export interface ProviderRuntime {
@@ -134,6 +156,8 @@ export interface ProviderRuntime {
   message: string | null;
   last_attempt_at: number | null;
   last_success_at: number | null;
+  /** 连续采集失败后的下次自动重试时间；null 表示不在退避期。手动刷新不受退避限制。 */
+  next_retry_at: number | null;
 }
 
 export interface RuntimeView {
@@ -144,6 +168,8 @@ export interface RuntimeView {
   last_provider_cycle_at: number | null;
   last_intel_cycle_at: number | null;
   recheck_pending: boolean;
+  /** 数据库完整性检查未通过时的问题描述；null 表示通过或尚未检查 */
+  db_integrity_error: string | null;
 }
 
 export interface CreditLink {
@@ -152,11 +178,9 @@ export interface CreditLink {
 }
 
 export interface Dashboard {
-  now: number;
   settings: Settings;
   runtime: RuntimeView;
   pools: PoolView[];
-  intel_latest: IntelItem[];
   unread_count: number;
   events: EventItem[];
   credits: CreditLink[];
@@ -186,6 +210,8 @@ export interface Settings {
   agy_mode: string; // cli | manual | mock | off
   agy_manual: AgyManual;
   tokenusage_enabled: boolean;
+  /** 登录 Windows 后在后台启动（驻留托盘）并开始采集 */
+  autostart: boolean;
   plans: Record<string, PlanConfig>;
 }
 
@@ -210,11 +236,6 @@ export interface DayBudget {
   end_offset_days: number;
 }
 
-export interface WindowRef {
-  kind: string;
-  label: string;
-}
-
 export interface MultiSeries {
   id: string;
   label: string;
@@ -224,6 +245,28 @@ export interface MultiSeries {
   windowStart: number | null;
   resetsAt: number | null;
   reserve: number;
+  /** 「近 N 天」视图的数据（未加载时为 null 或缺省）：跨周期采样、各周期计划曲线与回看起点 */
+  history?: PlannerSample[] | null;
+  historyCurves?: CurvePoint[][] | null;
+  historySince?: number | null;
+}
+
+/** 「近 N 天」跨周期历史：get_history 返回，不受当前周期限制 */
+export interface HistoryView {
+  now: number;
+  platform: string;
+  pool_id: string;
+  pool_label: string;
+  source: string;
+  is_real: boolean;
+  window_kind: string;
+  window_minutes: number | null;
+  /** 回看起点（秒级时间戳） */
+  since: number;
+  /** 回看范围内该窗口的全部采样，按时间升序 */
+  samples: PlannerSample[];
+  /** 各周期的计划剩余曲线，按时间升序、互不重叠；没有重置时间或窗口时长的周期为空数组 */
+  curves: CurvePoint[][];
 }
 
 export interface PlannerView {
@@ -242,5 +285,4 @@ export interface PlannerView {
   samples: PlannerSample[];
   daily_budgets: DayBudget[];
   events: EventItem[];
-  windows: WindowRef[];
 }

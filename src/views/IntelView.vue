@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { Dashboard, IntelItem } from '../types';
+import type { Dashboard, IntelItem, IntelReadPayload } from '../types';
 import { api } from '../api';
 import Icon from '../components/Icon.vue';
 import { fmtDateTime, fmtRelative, intelEventLabel, intelCredibilityLabel, platformLabel, eventKindLabel, pad } from '../format';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
-const emit = defineEmits<{ (e: 'refresh'): void }>();
+// read：标记已读后回传标记范围与最新未读数，由 App 就地更新角标并清除总览提醒
+const emit = defineEmits<{ (e: 'refresh'): void; (e: 'read', payload: IntelReadPayload): void }>();
 
 const filter = ref<'all' | 'codex' | 'agy'>('all');
 const unreadOnly = ref(false);
@@ -27,7 +28,9 @@ async function load() {
     if (seq === loadSeq) loading.value = false;
   }
 }
-watch([filter, unreadOnly, () => props.dashboard], load, { immediate: true });
+// 后台每个情报周期会更新 last_intel_cycle_at，届时重新拉取；标记已读不再触发全量 dashboard 刷新，
+// 所以这里只在这些真正改变列表的时机加载
+watch([filter, unreadOnly, () => props.dashboard.runtime.last_intel_cycle_at], load, { immediate: true });
 
 const groups = computed(() => {
   const map = new Map<string, IntelItem[]>();
@@ -48,14 +51,19 @@ function typeTone(t: string): string {
   return 'info';
 }
 
-async function openItem(it: IntelItem) {
-  if (!it.is_read) {
-    try {
-      await api.markRead(it.uid);
-    } catch {
-      // 标记已读失败不阻止打开原帖
-    }
+/** 标记已读：用后端返回的未读数就地更新角标，并清除总览对应的公告提醒，再刷新列表 */
+async function markRead(uid: string | null, platform: string | null = null) {
+  try {
+    const unread = await api.markRead(uid, platform);
+    emit('read', { uid, platform, unread });
+    await load();
+  } catch {
+    // 标记失败时保持页面状态
   }
+}
+
+async function openItem(it: IntelItem) {
+  if (!it.is_read) await markRead(it.uid);
   try {
     await api.openExternal(it.url);
   } catch {
@@ -63,22 +71,9 @@ async function openItem(it: IntelItem) {
   }
 }
 
-async function markRead(it: IntelItem, ev: Event) {
-  ev.stopPropagation();
-  try {
-    await api.markRead(it.uid);
-  } catch {
-    // 忽略单条标记失败
-  }
-}
-
-async function markAll() {
-  // 与当前平台筛选保持一致：筛选某平台时只标记该平台，全部平台时标记所有
-  try {
-    await api.markRead(null, filter.value === 'all' ? null : filter.value);
-  } catch {
-    // 忽略标记失败
-  }
+// 与当前平台筛选保持一致：筛选某平台时只标记该平台，全部平台时标记所有
+function markAll() {
+  markRead(null, filter.value === 'all' ? null : filter.value);
 }
 
 async function openLink(url: string) {
@@ -125,7 +120,7 @@ async function openLink(url: string) {
         <button class="btn sm" @click="emit('refresh')">立即刷新</button>
       </div>
 
-      <div class="section-head" style="margin-top: 18px">
+      <div class="section-head timeline-head">
         <span class="section-title">重置情报时间线</span>
         <span class="section-meta">{{ loading ? '加载中…' : '' }}</span>
       </div>
@@ -152,7 +147,7 @@ async function openLink(url: string) {
               <span class="tl-title">{{ it.title }}</span>
               <span class="tl-actions">
                 <a href="#" @click.stop.prevent="openItem(it)" @keydown.stop>打开原始公告 ↗</a>
-                <a v-if="!it.is_read" href="#" @click.prevent="markRead(it, $event)" @keydown.stop>标为已读</a>
+                <a v-if="!it.is_read" href="#" @click.prevent.stop="markRead(it.uid)" @keydown.stop>标为已读</a>
               </span>
             </div>
             <div class="tl-summary">{{ it.summary }}</div>

@@ -1,3 +1,5 @@
+import type { PlanEval } from './types';
+
 export function pad(n: number): string {
   return n < 10 ? '0' + n : '' + n;
 }
@@ -25,6 +27,26 @@ export function fmtClock(ts: number | null | undefined): string {
   if (!ts) return '—';
   const d = new Date(ts * 1000);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+/** 星期文案（周一 … 周日） */
+export function weekdayName(d: Date): string {
+  return WEEKDAYS[d.getDay()];
+}
+
+/** 时间戳所在的本地日期键（YYYY-MM-DD） */
+export function dayKey(ts: number): string {
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** 日期键（YYYY-MM-DD）→ 带星期的展示文案；无法解析时原样返回 */
+export function fmtDateWithWeekday(day: string): string {
+  // 取当天正午，避开夏令时切换日的 0 点不存在的情况
+  const d = new Date(`${day}T12:00:00`);
+  return Number.isNaN(d.getTime()) ? day : `${day} ${WEEKDAYS[d.getDay()]}`;
 }
 
 export function fmtDuration(sec: number | null | undefined): string {
@@ -60,6 +82,17 @@ export function fmtSigned(n: number, digits = 1): string {
   return `${s}${n.toFixed(digits)}`;
 }
 
+/** 带符号的百分点（如偏差「实际 − 计划」）；缺失时为 — */
+export function fmtSignedPp(n: number | null | undefined, digits = 1): string {
+  if (n === null || n === undefined || Number.isNaN(n)) return '—';
+  return `${fmtSigned(n, digits)} pp`;
+}
+
+/** 周期进度（0..1）的百分比文案；缺失时为 — */
+export function fmtProgress(p: number | null | undefined): string {
+  return p === null || p === undefined ? '—' : fmtPct(p * 100, 1);
+}
+
 export function statusLabel(s: string): string {
   switch (s) {
     case 'under':
@@ -75,7 +108,12 @@ export function statusLabel(s: string): string {
   }
 }
 
-export function statusHint(s: string): string {
+/**
+ * 状态说明。传入 eval 时，「消耗过快」会说明是哪条判定触发：
+ * 实际剩余已跌破应急储备，或按周期平均速度外推预计重置前会跌破储备
+ * （后者与详情页「预计重置时还剩」的近期速度口径不同，这里点明以免看起来矛盾）。
+ */
+export function statusHint(s: string, e?: PlanEval | null): string {
   switch (s) {
     case 'under':
       return '剩余多于计划，可适当加快使用，避免周期末浪费';
@@ -84,7 +122,9 @@ export function statusHint(s: string): string {
     case 'fast':
       return '消耗快于计划，注意控制节奏';
     case 'over':
-      return '已跌破应急储备或预计重置前会击穿储备';
+      if (!e) return '已跌破应急储备或预计重置前会击穿储备';
+      if (e.actual_remaining <= e.reserve_percent) return '实际剩余已跌破应急储备';
+      return `按周期平均速度外推，预计重置前会跌破应急储备（预计剩余 ${fmtPct(e.projected_reset_remaining, 0)}）`;
     default:
       return '';
   }

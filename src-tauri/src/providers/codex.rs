@@ -13,12 +13,13 @@ const WINDOW_WEEKLY: i64 = 10080;
 /// 不读取凭证文件、不发送推理请求、不兑换重置卡。
 pub async fn collect() -> Result<Vec<PoolSnapshot>, String> {
     let now = crate::engine::now_ts();
-    let raw = tokio::time::timeout(READ_TIMEOUT, read_via_app_server())
-        .await
-        .map_err(|_| "读取 Codex 额度超时（app-server 未在 25 秒内返回）".to_string())??;
+    let raw = read_via_app_server().await?;
     parse_rate_limits(&raw, now)
 }
 
+/// 拉起 app-server 并完成一次只读请求。超时与任何提前返回都由本函数统一收尾，
+/// 保证 `taskkill /T /F` 清理整棵子进程树一定执行（若在调用方用 timeout 包住整个 future，
+/// 超时 drop 时会跳过清理，只留下 cmd.exe 被杀、codex 子进程残留）。
 async fn read_via_app_server() -> Result<Value, String> {
     #[cfg(windows)]
     let mut cmd = {
@@ -43,6 +44,30 @@ async fn read_via_app_server() -> Result<Value, String> {
         .spawn()
         .map_err(|e| format!("无法启动 codex app-server：{e}。请确认已安装 Codex CLI 并在 PATH 中"))?;
     let pid = child.id();
+    let outcome = tokio::time::timeout(READ_TIMEOUT, session(&mut child)).await;
+
+    // 主动结束子进程（Windows 下连同 cmd 子进程树一起结束）
+    let _ = child.start_kill();
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+
+    match outcome {
+        Err(_) => Err("读取 Codex 额度超时（app-server 未在 25 秒内返回）".into()),
+        Ok(res) => res,
+    }
+}
+
+async fn session(child: &mut tokio::process::Child) -> Result<Value, String> {
     let mut stdin = child.stdin.take().ok_or("无法打开 app-server 输入流")?;
     let stdout = child.stdout.take().ok_or("无法打开 app-server 输出流")?;
     let mut lines = BufReader::new(stdout).lines();
@@ -68,19 +93,16 @@ async fn read_via_app_server() -> Result<Value, String> {
 
     let mut got_init = false;
     let mut result: Option<Result<Value, String>> = None;
-    let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
     loop {
-        let next = tokio::time::timeout_at(deadline, lines.next_line()).await;
-        let line = match next {
-            Err(_) => break,
-            Ok(Ok(Some(l))) => l,
-            Ok(Ok(None)) => {
+        let line = match lines.next_line().await {
+            Ok(Some(l)) => l,
+            Ok(None) => {
                 if result.is_none() {
                     result = Some(Err("Codex app-server 提前退出，请检查本机 Codex 登录状态".into()));
                 }
                 break;
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 result = Some(Err(format!("读取 app-server 输出失败：{e}")));
                 break;
             }
@@ -92,7 +114,7 @@ async fn read_via_app_server() -> Result<Value, String> {
         let id = msg.get("id").and_then(|v| v.as_i64());
         match id {
             Some(1) if !got_init => {
-                if let Some(err) = msg.get("error") {
+                if let Some(err) = error_field(&msg) {
                     result = Some(Err(format!("Codex app-server 初始化失败：{}", short_json(err))));
                     break;
                 }
@@ -109,7 +131,7 @@ async fn read_via_app_server() -> Result<Value, String> {
                 .await?;
             }
             Some(2) => {
-                if let Some(err) = msg.get("error") {
+                if let Some(err) = error_field(&msg) {
                     result = Some(Err(format!("读取 Codex 额度被拒绝：{}", short_json(err))));
                 } else {
                     result = Some(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
@@ -120,26 +142,16 @@ async fn read_via_app_server() -> Result<Value, String> {
         }
     }
 
-    // 主动结束子进程（Windows 下连同 cmd 子进程树一起结束）
     let _ = stdin.shutdown().await;
-    let _ = child.start_kill();
-    #[cfg(windows)]
-    if let Some(pid) = pid {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
-    }
-    #[cfg(not(windows))]
-    let _ = pid;
-
     match result {
         Some(r) => r,
         None => Err("Codex app-server 未返回额度数据".into()),
     }
+}
+
+/// JSON-RPC 响应里的 `error` 字段在成功时可能显式为 null，只有非 null 才算错误。
+fn error_field(msg: &Value) -> Option<&Value> {
+    msg.get("error").filter(|v| !v.is_null())
 }
 
 fn short_json(v: &Value) -> String {
@@ -362,5 +374,13 @@ mod tests {
     fn empty_result_is_error() {
         let raw = json!({ "rateLimits": null });
         assert!(parse_rate_limits(&raw, 0).is_err());
+    }
+
+    #[test]
+    fn null_error_field_is_not_an_error() {
+        // 成功响应可能显式带 "error": null，不能当作失败
+        assert!(error_field(&json!({ "id": 2, "error": null, "result": {} })).is_none());
+        assert!(error_field(&json!({ "id": 2, "result": {} })).is_none());
+        assert!(error_field(&json!({ "id": 2, "error": { "code": -1, "message": "x" } })).is_some());
     }
 }

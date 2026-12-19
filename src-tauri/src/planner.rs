@@ -1,5 +1,6 @@
 use crate::models::{Phase, PlanConfig};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 默认 7 天权重模板：前期 [25, 20]（45%）、中期 [15, 13, 10]（38%）、后期 [9, 8]（17%）。
 pub const TEMPLATE_EARLY: [f64; 2] = [25.0, 20.0];
@@ -20,6 +21,13 @@ pub fn default_plan() -> PlanConfig {
         reserve_percent: 5.0,
         deviation_threshold_percent: 5.0,
         temp_boost: false,
+    }
+}
+
+/// `PlanConfig::default()` 即默认策略：serde 反序列化缺失字段时据此兜底。
+impl Default for PlanConfig {
+    fn default() -> Self {
+        default_plan()
     }
 }
 
@@ -364,6 +372,171 @@ pub fn window_sample_since(fallback_since: i64, resets_at: Option<i64>, window_m
     }
 }
 
+/// 5 小时窗口与周窗口的配对采样（同一额度池、同一采集时刻）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RatioPair {
+    pub captured_at: i64,
+    pub short_used_percent: f64,
+    pub short_resets_at: Option<i64>,
+    pub weekly_used_percent: f64,
+    pub weekly_resets_at: Option<i64>,
+}
+
+/// 由历史采样估算的「5 小时额度 ↔ 周额度」换算。
+/// 官方接口只给百分比、没有绝对额度；同一笔用量同时计入两个窗口，
+/// 因此在两个窗口都未重置的区间内，Δ周额度% / Δ5小时% 即为两者的容量比。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RatioEstimate {
+    /// 每消耗 1 个百分点的 5 小时额度对应消耗多少个百分点周额度
+    /// （1 个完整 5 小时额度 ≈ ratio × 100% 周额度）
+    pub ratio: f64,
+    /// 累计计入的 5 小时已用百分点
+    pub short_span_pp: f64,
+    /// 累计计入的周已用百分点
+    pub weekly_span_pp: f64,
+    /// 计入的增量区间数
+    pub interval_count: usize,
+    /// 参与估算的最早 / 最新采样时间
+    pub first_at: i64,
+    pub last_at: i64,
+    /// 各 5 小时周期分别估算的比值范围（至少 2 个用量足够的周期时给出）
+    pub cycle_min_ratio: Option<f64>,
+    pub cycle_max_ratio: Option<f64>,
+}
+
+/// 估算换算比所需的最小累计用量（百分点），避免舍入噪声主导结果。
+const RATIO_MIN_SHORT_SPAN_PP: f64 = 20.0;
+const RATIO_MIN_WEEKLY_SPAN_PP: f64 = 2.0;
+/// 单个 5 小时周期至少累计这么多 5 小时用量，才参与周期波动范围统计。
+const RATIO_MIN_CYCLE_SHORT_PP: f64 = 5.0;
+
+/// 用同一池的配对采样估算 5 小时额度与周额度的容量比。
+/// `pairs` 需按采集时间升序；只统计两个窗口重置时间均未变化且已用比例未下降的区间。
+/// 累计用量不足时返回 None（界面显示「样本不足」）。
+pub fn estimate_ratio(pairs: &[RatioPair]) -> Option<RatioEstimate> {
+    if pairs.len() < 2 {
+        return None;
+    }
+    let mut short_span = 0.0;
+    let mut weekly_span = 0.0;
+    let mut interval_count = 0usize;
+    let mut cycles: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+    let mut first_at = i64::MAX;
+    let mut last_at = i64::MIN;
+    for w in pairs.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if b.captured_at <= a.captured_at {
+            continue;
+        }
+        // 两个窗口都必须有重置时间且前后一致：否则增量里混入了重置（或无法判断是否重置）
+        let (Some(short_reset), Some(weekly_reset)) = (a.short_resets_at, a.weekly_resets_at) else { continue };
+        if b.short_resets_at != Some(short_reset) || b.weekly_resets_at != Some(weekly_reset) {
+            continue;
+        }
+        // 额度恢复 / 提前重置等下降不计入，只累加正向增量
+        let ds = b.short_used_percent - a.short_used_percent;
+        let dw = b.weekly_used_percent - a.weekly_used_percent;
+        if ds < 0.0 || dw < 0.0 || (ds == 0.0 && dw == 0.0) {
+            continue;
+        }
+        short_span += ds;
+        weekly_span += dw;
+        interval_count += 1;
+        first_at = first_at.min(a.captured_at);
+        last_at = last_at.max(b.captured_at);
+        let cycle = cycles.entry(short_reset).or_insert((0.0, 0.0));
+        cycle.0 += ds;
+        cycle.1 += dw;
+    }
+    if short_span < RATIO_MIN_SHORT_SPAN_PP || weekly_span < RATIO_MIN_WEEKLY_SPAN_PP {
+        return None;
+    }
+    let ratio = weekly_span / short_span;
+    let cycle_ratios: Vec<f64> = cycles
+        .values()
+        .filter(|(ds, dw)| *ds >= RATIO_MIN_CYCLE_SHORT_PP && *dw > 0.0)
+        .map(|(ds, dw)| dw / ds)
+        .collect();
+    let (cycle_min_ratio, cycle_max_ratio) = if cycle_ratios.len() >= 2 {
+        let min = cycle_ratios.iter().cloned().fold(f64::INFINITY, f64::min);
+        let max = cycle_ratios.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        (Some(min), Some(max))
+    } else {
+        (None, None)
+    };
+    Some(RatioEstimate {
+        ratio,
+        short_span_pp: short_span,
+        weekly_span_pp: weekly_span,
+        interval_count,
+        first_at,
+        last_at,
+        cycle_min_ratio,
+        cycle_max_ratio,
+    })
+}
+
+/// 按周期切分采样所需的字段。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CycleSample {
+    pub captured_at: i64,
+    pub resets_at: Option<i64>,
+    pub window_minutes: Option<i64>,
+}
+
+/// 一组采样所属的周期：由重置时间与窗口时长确定。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cycle {
+    pub resets_at: Option<i64>,
+    pub window_minutes: Option<i64>,
+}
+
+/// 重置时间的位移容差（秒），与异常检测一致：覆盖接口返回的 ±1 秒抖动。
+const CYCLE_SHIFT_TOLERANCE: i64 = 120;
+
+/// 把按时间升序的采样归入各自周期，返回（每条采样的周期下标，周期列表）。
+/// 周期按首次出现的先后排列。
+///
+/// 周期以重置时间与窗口时长区分。滚动窗口（如 Codex 5 小时额度）的 resetsAt 会随读取时间顺延：
+/// 位移与两条采样的经过时间一致（容差 120 秒）时视为同一周期，周期采用最新的重置时间。
+/// 没有重置时间的采样归入「无重置时间」的周期，不与有重置时间的周期合并。
+pub fn group_by_cycle(samples: &[CycleSample]) -> (Vec<usize>, Vec<Cycle>) {
+    let mut index = Vec::with_capacity(samples.len());
+    let mut cycles: Vec<Cycle> = Vec::new();
+    // 上一条采样的时间（周期在时间上连续，上一条必属于当前周期）
+    let mut last_at: Option<i64> = None;
+    for s in samples {
+        let new_cycle = match cycles.last_mut() {
+            None => true,
+            Some(cur) if cur.window_minutes != s.window_minutes => true,
+            Some(cur) => match (cur.resets_at, s.resets_at) {
+                (None, None) => false,
+                (None, Some(_)) | (Some(_), None) => true,
+                (Some(prev_resets), Some(resets)) => {
+                    let shift = resets - prev_resets;
+                    if shift.abs() <= CYCLE_SHIFT_TOLERANCE {
+                        false
+                    } else {
+                        let elapsed = last_at.map(|t| s.captured_at - t).unwrap_or(0);
+                        // 位移与经过时间一致 → 滚动窗口自然顺延，仍是同一周期
+                        let sliding = shift > 0 && (shift - elapsed).abs() <= CYCLE_SHIFT_TOLERANCE;
+                        if sliding {
+                            cur.resets_at = Some(resets);
+                        }
+                        !sliding
+                    }
+                }
+            },
+        };
+        if new_cycle {
+            cycles.push(Cycle { resets_at: s.resets_at, window_minutes: s.window_minutes });
+        }
+        index.push(cycles.len() - 1);
+        last_at = Some(s.captured_at);
+    }
+    (index, cycles)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +782,81 @@ mod tests {
         assert_eq!(p.exhausted_before_reset, Some(false));
     }
 
+    fn cyc(captured_at: i64, resets_at: Option<i64>, window_minutes: i64) -> CycleSample {
+        CycleSample { captured_at, resets_at, window_minutes: Some(window_minutes) }
+    }
+
+    #[test]
+    fn group_by_cycle_splits_on_reset_and_tolerates_jitter() {
+        let w = 7 * 86400;
+        let r1 = 1_800_000_000i64;
+        let s = vec![
+            cyc(r1 - w, Some(r1), w),
+            cyc(r1 - w + 180, Some(r1 + 1), w), // ±1 秒抖动：同一周期
+            cyc(r1 - 60, Some(r1), w),
+            cyc(r1 + 60, Some(r1 + w), w), // 正常重置：进入下一周期
+            cyc(r1 + 240, Some(r1 + w), w),
+        ];
+        let (index, cycles) = group_by_cycle(&s);
+        assert_eq!(index, vec![0, 0, 0, 1, 1]);
+        assert_eq!(
+            cycles,
+            vec![
+                Cycle { resets_at: Some(r1), window_minutes: Some(w) },
+                Cycle { resets_at: Some(r1 + w), window_minutes: Some(w) },
+            ]
+        );
+        assert!(group_by_cycle(&[]).0.is_empty());
+    }
+
+    #[test]
+    fn group_by_cycle_early_reset_and_window_change_start_new_cycle() {
+        let w = 7 * 86400;
+        let r1 = 1_800_000_000i64;
+        // 重置时间提前（位移为负，不是自然顺延）→ 新周期
+        let s = vec![cyc(r1 - w, Some(r1), w), cyc(r1 - w + 180, Some(r1 - 86400), w)];
+        let (index, cycles) = group_by_cycle(&s);
+        assert_eq!(index, vec![0, 1]);
+        assert_eq!(cycles[1].resets_at, Some(r1 - 86400));
+        // 窗口时长变化 → 新周期
+        let s = vec![cyc(r1 - w, Some(r1), w), cyc(r1 - w + 180, Some(r1), 5 * 86400)];
+        assert_eq!(group_by_cycle(&s).0, vec![0, 1]);
+    }
+
+    #[test]
+    fn group_by_cycle_follows_sliding_window() {
+        // Codex 5 小时窗口：每次读取 resetsAt 随读取时间一起顺延
+        let r = 1_800_000_000i64;
+        let s = vec![
+            cyc(r, Some(r + 300 * 60), 300),
+            cyc(r + 180, Some(r + 180 + 300 * 60), 300),
+            cyc(r + 360, Some(r + 360 + 300 * 60), 300),
+        ];
+        let (index, cycles) = group_by_cycle(&s);
+        assert_eq!(index, vec![0, 0, 0]);
+        // 周期采用最新的重置时间
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].resets_at, Some(r + 360 + 300 * 60));
+        // 位移与经过时间不一致（如停用后重新计时）→ 新周期
+        let s = vec![cyc(r, Some(r + 300 * 60), 300), cyc(r + 180, Some(r + 7200 + 300 * 60), 300)];
+        assert_eq!(group_by_cycle(&s).0, vec![0, 1]);
+    }
+
+    #[test]
+    fn group_by_cycle_keeps_missing_reset_time_separate() {
+        let w = 7 * 86400;
+        let r1 = 1_800_000_000i64;
+        let s = vec![
+            CycleSample { captured_at: r1 - w, resets_at: None, window_minutes: Some(w) },
+            CycleSample { captured_at: r1 - w + 180, resets_at: None, window_minutes: Some(w) },
+            cyc(r1 - w + 360, Some(r1), w),
+            CycleSample { captured_at: r1 - w + 540, resets_at: None, window_minutes: Some(w) },
+        ];
+        let (index, cycles) = group_by_cycle(&s);
+        assert_eq!(index, vec![0, 0, 1, 2]);
+        assert_eq!(cycles.iter().filter(|c| c.resets_at.is_none()).count(), 2);
+    }
+
     #[test]
     fn pace_flags_reserve_breach_even_when_eta_is_after_reset() {
         let now = 1_000_000i64;
@@ -623,5 +871,78 @@ mod tests {
         assert_eq!(p.exhausted_before_reset, Some(true));
         // 名义耗尽时间晚于重置，但已预警会击穿储备
         assert!(p.eta_exhaust_at.unwrap() > now + 100 * 3600);
+    }
+
+    fn pair(t: i64, s: f64, sr: Option<i64>, w: f64, wr: Option<i64>) -> RatioPair {
+        RatioPair { captured_at: t, short_used_percent: s, short_resets_at: sr, weekly_used_percent: w, weekly_resets_at: wr }
+    }
+
+    #[test]
+    fn ratio_estimate_from_paired_increments() {
+        let wr = Some(2_000_000);
+        let pairs = vec![
+            pair(0, 0.0, Some(1000), 10.0, wr),
+            pair(60, 5.0, Some(1000), 11.0, wr),
+            pair(120, 10.0, Some(1000), 12.0, wr),
+            pair(180, 10.5, Some(1000), 12.2, wr),
+            // 5 小时窗口重置：下降与新重置时间都不计入
+            pair(200, 0.0, Some(2000), 12.2, wr),
+            pair(260, 8.0, Some(2000), 14.0, wr),
+            pair(320, 16.0, Some(2000), 16.0, wr),
+        ];
+        let e = estimate_ratio(&pairs).unwrap();
+        approx(e.short_span_pp, 26.5);
+        approx(e.weekly_span_pp, 6.0);
+        approx(e.ratio, 6.0 / 26.5);
+        assert_eq!(e.interval_count, 5);
+        assert_eq!(e.first_at, 0);
+        assert_eq!(e.last_at, 320);
+        // 两个 5 小时周期各累计 ≥5pp：范围按周期分别估算
+        approx(e.cycle_min_ratio.unwrap(), 2.2 / 10.5);
+        approx(e.cycle_max_ratio.unwrap(), 3.8 / 16.0);
+    }
+
+    #[test]
+    fn ratio_estimate_skips_resets_recovery_and_missing_reset_time() {
+        let wr = Some(2_000_000);
+        let pairs = vec![
+            pair(0, 10.0, Some(1000), 20.0, wr),
+            // 已用下降（额度恢复 / 提前重置）→ 不计入
+            pair(60, 8.0, Some(1000), 19.0, wr),
+            pair(120, 20.0, Some(1000), 22.0, wr),
+            // 周窗口重置时间变化 → 不计入
+            pair(180, 30.0, Some(1000), 24.0, Some(3_000_000)),
+            pair(240, 40.0, Some(1000), 26.0, Some(3_000_000)),
+            // 缺少重置时间 → 不计入
+            pair(300, 50.0, None, 28.0, Some(3_000_000)),
+            pair(360, 60.0, None, 30.0, Some(3_000_000)),
+        ];
+        let e = estimate_ratio(&pairs).unwrap();
+        // 只计入 60→120 与 180→240 两段（重置变化、缺少重置时间、用量下降的区间都跳过）
+        approx(e.short_span_pp, 12.0 + 10.0);
+        approx(e.weekly_span_pp, 3.0 + 2.0);
+        approx(e.ratio, 5.0 / 22.0);
+        assert_eq!(e.interval_count, 2);
+        assert!(e.cycle_min_ratio.is_none() && e.cycle_max_ratio.is_none());
+    }
+
+    #[test]
+    fn ratio_estimate_requires_enough_usage() {
+        let wr = Some(2_000_000);
+        // 累计 5 小时用量不足 20pp
+        let small = vec![
+            pair(0, 0.0, Some(1000), 10.0, wr),
+            pair(60, 10.0, Some(1000), 12.0, wr),
+            pair(120, 19.0, Some(1000), 13.8, wr),
+        ];
+        assert!(estimate_ratio(&small).is_none());
+        // 5 小时用量够但周额度增量不足 2pp
+        let flat_weekly = vec![
+            pair(0, 0.0, Some(1000), 10.0, wr),
+            pair(60, 30.0, Some(1000), 11.0, wr),
+        ];
+        assert!(estimate_ratio(&flat_weekly).is_none());
+        assert!(estimate_ratio(&[]).is_none());
+        assert!(estimate_ratio(&[pair(0, 0.0, Some(1000), 0.0, wr)]).is_none());
     }
 }

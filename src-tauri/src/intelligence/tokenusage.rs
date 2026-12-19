@@ -1,3 +1,4 @@
+use super::SourceResult;
 use crate::models::IntelItem;
 use serde::Deserialize;
 use serde_json::Value;
@@ -6,7 +7,7 @@ pub const API_CODEX: &str = "https://tokenusage.dev/api/resets";
 pub const API_AGY: &str = "https://tokenusage.dev/api/antigravity-resets";
 pub const CREDIT_CODEX: &str = "https://tokenusage.dev/resets";
 pub const CREDIT_AGY: &str = "https://tokenusage.dev/antigravity-reset";
-pub const USER_AGENT: &str = "QuotaRadar/0.1 (local desktop quota monitor)";
+pub const USER_AGENT: &str = concat!("QuotaRadar/", env!("CARGO_PKG_VERSION"), " (local desktop quota monitor)");
 
 /// 解析 RFC3339 时间戳为 Unix 秒。支持 Z 与 ±HH:MM 时区。
 /// 全程按字节解析，避免对非 ASCII 输入做字符串切片时 panic。
@@ -89,46 +90,43 @@ struct RawReset {
     url: Option<String>,
     #[serde(default)]
     posted_at: Option<String>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    detected_at: Option<String>,
     #[serde(default)]
     reset_type: Option<String>,
 }
 
-/// 拉取全部平台情报。返回 (items, errors)：部分平台失败时仍返回成功的条目，同时保留错误信息。
-pub async fn fetch(client: &reqwest::Client, now: i64) -> (Vec<IntelItem>, Vec<String>) {
+/// 拉取全部平台情报，按平台逐个返回结果；部分平台失败时仍返回成功平台的条目。
+pub async fn fetch(client: &reqwest::Client, now: i64) -> Vec<SourceResult> {
     // 两个数据源并行请求，缩短刷新等待时间
     let (codex, agy) = tokio::join!(
         fetch_one(client, "codex", API_CODEX, now),
         fetch_one(client, "agy", API_AGY, now)
     );
-    let mut out = Vec::new();
-    let mut errs = Vec::new();
-    for res in [codex, agy] {
-        match res {
-            Ok(mut v) => out.append(&mut v),
-            Err(e) => errs.push(e),
-        }
-    }
-    (out, errs)
+    vec![codex, agy]
 }
 
-async fn fetch_one(client: &reqwest::Client, platform: &str, url: &str, now: i64) -> Result<Vec<IntelItem>, String> {
-    let resp = client
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/json")
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| format!("请求 {url} 失败：{e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("{url} 返回 HTTP {}", status.as_u16()));
+async fn fetch_one(client: &reqwest::Client, platform: &str, url: &str, now: i64) -> SourceResult {
+    let fetched: Result<Vec<IntelItem>, String> = async {
+        let resp = client
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json")
+            .timeout(std::time::Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("请求 {url} 失败：{e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("{url} 返回 HTTP {}", status.as_u16()));
+        }
+        let feed: Feed = resp.json().await.map_err(|e| format!("解析 {url} 返回失败：{e}"))?;
+        Ok(feed.resets.iter().filter_map(|r| normalize(platform, r, now)).collect())
     }
-    let feed: Feed = resp.json().await.map_err(|e| format!("解析 {url} 返回失败：{e}"))?;
-    Ok(feed.resets.iter().filter_map(|r| normalize(platform, r, now)).collect())
+    .await;
+    let (items, error) = match fetched {
+        Ok(items) => (items, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    SourceResult { platform: platform.to_string(), items, error }
 }
 
 fn normalize(platform: &str, r: &RawReset, now: i64) -> Option<IntelItem> {
@@ -180,7 +178,7 @@ fn normalize(platform: &str, r: &RawReset, now: i64) -> Option<IntelItem> {
 }
 
 /// 供单元测试与解析验证使用：解析 API 原始 JSON。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn parse_feed_json(platform: &str, body: &Value, now: i64) -> Vec<IntelItem> {
     let feed: Feed = match serde_json::from_value(body.clone()) {
         Ok(f) => f,

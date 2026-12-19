@@ -3,8 +3,9 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api } from './api';
-import type { Dashboard, PoolView, WindowView } from './types';
-import { fmtClock, fmtDateTime, fmtRelative, platformLabel } from './format';
+import type { Dashboard, IntelReadPayload, PoolView, WindowView } from './types';
+import { fmtClock, fmtDateTime, fmtRelative } from './format';
+import { sourceShort, sourceTone } from './present';
 import Icon from './components/Icon.vue';
 import OverviewView from './views/OverviewView.vue';
 import PoolDetailView from './views/PoolDetailView.vue';
@@ -34,6 +35,7 @@ const titles: Record<Tab, string> = { overview: '总览', planner: '额度规划
 
 let loadInFlight = false;
 let loadPending = false;
+let intelRev = 0;
 async function load() {
   if (loadInFlight) {
     loadPending = true;
@@ -41,8 +43,15 @@ async function load() {
   }
   loadInFlight = true;
   try {
-    dashboard.value = await api.dashboard();
-    loadError.value = null;
+    const rev = intelRev;
+    const d = await api.dashboard();
+    if (rev !== intelRev) {
+      // 请求期间本地已更新已读状态，丢弃这份可能较旧的结果并立即重拉
+      loadPending = true;
+    } else {
+      dashboard.value = d;
+      loadError.value = null;
+    }
   } catch (e) {
     loadError.value = String(e);
   } finally {
@@ -130,6 +139,7 @@ function toggleTheme() {
   const idx = THEME_ORDER.indexOf(themePref.value);
   const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
   setThemePref(next);
+  if (dashboard.value) dashboard.value.settings.theme = next;
   api.setTheme(next).catch((e) => (loadError.value = String(e)));
 }
 
@@ -168,7 +178,11 @@ function closeWindow() {
 onMounted(async () => {
   applyTheme();
   // 先注册监听再加载，避免错过启动时自动刷新发出的 qr://updated 事件
-  unlisten = await listen('qr://updated', () => load());
+  try {
+    unlisten = await listen('qr://updated', () => load());
+  } catch {
+    // 监听注册失败不阻止首屏加载与倒计时
+  }
   await load();
   startTick();
 });
@@ -179,7 +193,6 @@ onUnmounted(() => {
 });
 
 const unread = computed(() => dashboard.value?.unread_count ?? 0);
-const providers = computed(() => dashboard.value?.runtime.providers ?? []);
 const lastCycle = computed(() => dashboard.value?.runtime.last_provider_cycle_at ?? null);
 function provLabel(p: string) {
   return p === 'codex' ? 'Codex' : p === 'agy' ? 'Antigravity' : p;
@@ -192,6 +205,8 @@ const overallTone = computed(() => {
   const d = dashboard.value;
   if (!d) return '';
   const rt = d.runtime;
+  // 数据库损坏优先于采集状态：采集成功写入一个坏掉的库并不代表数据正常
+  if (rt.db_integrity_error) return 'err';
   if (rt.providers.some((p) => p.state === 'error') || rt.intel_error) return 'err';
   if (rt.providers.some((p) => p.state !== 'ok' && p.state !== 'disabled')) return 'warn';
   const intelOk = !d.settings.tokenusage_enabled || !!rt.intel_last_success_at;
@@ -200,6 +215,7 @@ const overallTone = computed(() => {
 });
 const overallText = computed(() => {
   if (!dashboard.value) return '正在加载…';
+  if (dashboard.value.runtime.db_integrity_error) return `数据库异常 · ${fmtClock(lastCycle.value)}`;
   if (overallTone.value === 'err') return `部分采集异常 · ${fmtClock(lastCycle.value)}`;
   if (overallTone.value === 'warn') return `等待采集 · ${fmtClock(lastCycle.value)}`;
   return `数据正常 · ${fmtClock(lastCycle.value)}`;
@@ -211,6 +227,7 @@ const overallTitle = computed(() => {
   if (d.runtime.intel_error) parts.push('情报源异常');
   else if (d.runtime.intel_last_success_at) parts.push('情报源正常');
   else parts.push('情报源尚未检查');
+  if (d.runtime.db_integrity_error) parts.unshift(`数据库完整性检查未通过：${d.runtime.db_integrity_error}`);
   return parts.join(' · ');
 });
 
@@ -232,14 +249,19 @@ const pageTitle = computed(() => {
   if (detail.value) return detailTitle.value;
   return titles[tab.value];
 });
-function sourceShort(pool: PoolView): string {
-  return pool.snapshot.source === 'codex-app-server' || pool.snapshot.source === 'agy-cli' ? '真实采集' : pool.snapshot.source === 'manual' ? '手动输入' : '模拟数据';
-}
-function sourceTone(pool: PoolView): string {
-  if (pool.data_status === 'error_stale') return 'err';
-  if (pool.data_status === 'stale' || pool.data_status === 'stale_manual' || pool.data_status === 'mock') return 'warn';
-  if (pool.data_status === 'manual') return 'info';
-  return 'ok';
+// 标记已读后，后端直接返回最新未读数：就地更新角标并清除匹配的总览公告提醒，
+// 不再为一次已读状态重建整份 dashboard
+function onIntelRead(payload: IntelReadPayload) {
+  intelRev++;
+  const d = dashboard.value;
+  if (!d) return;
+  d.unread_count = Math.min(d.unread_count, payload.unread);
+  for (const p of d.pools) {
+    const a = p.intel_alert;
+    if (!a) continue;
+    const matches = payload.uid ? a.uid === payload.uid : payload.platform ? a.platform === payload.platform : true;
+    if (matches) p.intel_alert = null;
+  }
 }
 </script>
 
@@ -331,7 +353,7 @@ function sourceTone(pool: PoolView): string {
       </header>
 
       <div ref="contentEl" class="content">
-        <div v-if="loadError" class="notice error" style="margin-bottom: 12px">
+        <div v-if="loadError" class="notice error load-error-notice">
           <div class="body">
             <div class="notice-title">界面加载失败</div>
             <div class="notice-text">{{ loadError }}</div>
@@ -339,6 +361,16 @@ function sourceTone(pool: PoolView): string {
         </div>
         <div v-if="!dashboard" class="empty-state">正在加载…</div>
         <template v-else>
+          <!-- 数据库完整性检查未通过：这类损坏下总览看起来仍正常，只是历史变空，需要在界面上明确提示 -->
+          <div v-if="dashboard.runtime.db_integrity_error" class="notice error db-integrity-notice" role="alert">
+            <div class="body">
+              <div class="notice-title">数据库完整性检查未通过</div>
+              <div class="notice-text">
+                本地数据库可能已受损：额度历史与情报不一定完整，采集与规划仍会继续。请查看运行日志（<code>%APPDATA%\dev.quotaradar.app\quotaradar.log</code>）并备份同目录下的
+                <code>quotaradar.db</code>。详情：{{ dashboard.runtime.db_integrity_error }}
+              </div>
+            </div>
+          </div>
           <template v-if="detail">
             <PoolDetailView
               v-if="detailPool && detailWindow"
@@ -350,6 +382,7 @@ function sourceTone(pool: PoolView): string {
               @refresh="refresh"
               @go="go"
               @planner="openPlanner"
+              @read="onIntelRead"
             />
             <div v-else class="empty-state">
               <h3>未找到该额度窗口</h3>
@@ -357,9 +390,9 @@ function sourceTone(pool: PoolView): string {
               <button class="btn primary" @click="backOverview">返回总览</button>
             </div>
           </template>
-          <OverviewView v-else-if="tab === 'overview'" :dashboard="dashboard" :now="now" @refresh="refresh" @go="go" @detail="openDetail" />
+          <OverviewView v-else-if="tab === 'overview'" :dashboard="dashboard" :now="now" @refresh="refresh" @go="go" @detail="openDetail" @read="onIntelRead" />
           <PlannerView v-else-if="tab === 'planner'" :dashboard="dashboard" :now="now" :focus="plannerFocus" />
-          <IntelView v-else-if="tab === 'intel'" :dashboard="dashboard" :now="now" @refresh="refresh" />
+          <IntelView v-else-if="tab === 'intel'" :dashboard="dashboard" :now="now" @refresh="refresh" @read="onIntelRead" />
           <SettingsView v-else-if="tab === 'settings'" :dashboard="dashboard" :now="now" @refresh="refresh" />
         </template>
       </div>

@@ -66,7 +66,7 @@
 | `border_focus` | `rgba(30,30,29,.38)` | 聚焦/悬停边框（不做发光 ring） |
 | `text` | `#131313` | 主文字、标题 |
 | `text2` | `#383835` | 正文、次级标题 |
-| `text3` | `#7b7974` | 辅助说明、元信息 |
+| `text3` | `#6f6d68` | 辅助说明、元信息 |
 | `text4` | `#a5a49a` | 占位符、弱化信息 |
 | `brand` | `#d97757` | 品牌标志、进度填充、未读点 |
 | `accent` | `#c6613f` | 关键强调、链接、开关开启态 |
@@ -132,8 +132,9 @@
 
 #### 对比度备注
 
-- 按 WCAG 计算：浅色 `text/bg = 18.1:1`、`text2/bg = 11.5:1`、`text3/bg = 4.24:1`、`accent/surface = 4.05:1`；深色 `text/bg = 16.7:1`、`text3/bg = 5.86:1`、`accent/bg = 4.34:1`。
-- `text3` 与浅色 `accent` 略低于 4.5:1，这是 link-downloader 的既有取舍；QuotaRadar 对**关键数值和状态**使用 `text` / `text2` / 语义色，`text3` 只承载说明文字，避免关键信息对比度不足。
+- 按 WCAG 计算：浅色 `text/bg = 18.1:1`、`text2/bg = 11.5:1`、`text3/bg = 5.03:1`（在 `subtle` 次级底色上 4.65:1）、`accent/surface = 4.05:1`；深色 `text/bg = 16.7:1`、`text3/bg = 5.86:1`、`accent/bg = 4.34:1`。
+- 浅色 `accent` 略低于 4.5:1，这是 link-downloader 的既有取舍；QuotaRadar 对**关键数值和状态**使用 `text` / `text2` / 语义色，避免关键信息对比度不足。
+- 浅色 `text3` 由 link-downloader 的 `#7b7974`（4.24:1）加深为 `#6f6d68`，使 12px 辅助说明文字满足 AA 正文对比度；这是与 link-downloader 的已知差异。
 
 ### 2.3 字体与字号层级
 

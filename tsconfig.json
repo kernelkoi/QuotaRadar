@@ -10,7 +10,12 @@
     "esModuleInterop": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    // 允许 import './x.ts'：被 Node 直接执行的纯模块之间需要显式扩展名
+    "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*.ts", "src/**/*.vue", "src/**/*.d.ts"]
+  // *.test.ts 由 Node 自带的测试运行器直接执行（类型擦除），不经过 vue-tsc：
+  // 它们用到 node:test / node:assert，纳入检查需要额外引入 @types/node
+  "include": ["src/**/*.ts", "src/**/*.vue", "src/**/*.d.ts"],
+  "exclude": ["src/**/*.test.ts"]
 }

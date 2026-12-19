@@ -53,7 +53,11 @@ pub struct PoolSnapshot {
     pub error: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+// 设置相关的结构体统一使用结构体级 serde(default)：以后新增字段时，旧库里缺少该字段的
+// JSON 仍能解析并取默认值，而不是整份设置解析失败后被回退为默认值。
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Phase {
     pub key: String,
     pub label: String,
@@ -61,7 +65,9 @@ pub struct Phase {
     pub share_percent: f64,
 }
 
+/// `Default` 即默认策略（见 `planner::default_plan`）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PlanConfig {
     /// front_loaded | uniform
     pub mode: String,
@@ -69,11 +75,11 @@ pub struct PlanConfig {
     pub reserve_percent: f64,
     pub deviation_threshold_percent: f64,
     /// 用户手动启用的临时加速消耗策略（仅在收到官方重置公告后由用户确认启用）。
-    #[serde(default)]
     pub temp_boost: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NotificationSettings {
     pub enabled: bool,
     pub intel_new: bool,
@@ -81,6 +87,7 @@ pub struct NotificationSettings {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AgyManual {
     /// 短周期剩余百分比（0-100），None 表示未填写
     pub short_remaining_percent: Option<f64>,
@@ -105,6 +112,7 @@ impl Default for AgyManual {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub refresh_provider_minutes: u32,
     pub refresh_intel_minutes: u32,
@@ -116,6 +124,8 @@ pub struct Settings {
     pub agy_mode: String,
     pub agy_manual: AgyManual,
     pub tokenusage_enabled: bool,
+    /// 登录 Windows 后在后台启动（驻留托盘）并开始采集
+    pub autostart: bool,
     pub plans: BTreeMap<String, PlanConfig>,
 }
 
@@ -134,6 +144,7 @@ impl Default for Settings {
             agy_mode: "cli".into(),
             agy_manual: AgyManual::default(),
             tokenusage_enabled: true,
+            autostart: false,
             plans: BTreeMap::new(),
         }
     }
@@ -146,6 +157,9 @@ pub struct ProviderRuntime {
     pub message: Option<String>,
     pub last_attempt_at: Option<i64>,
     pub last_success_at: Option<i64>,
+    /// 连续采集失败后的下次自动重试时间；为 None 表示不在退避期。手动刷新不受退避限制。
+    #[serde(default)]
+    pub next_retry_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

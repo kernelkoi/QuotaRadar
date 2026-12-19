@@ -8,5 +8,7 @@ src-tauri/gen/
 # local data & secrets
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 .env
 .env.*

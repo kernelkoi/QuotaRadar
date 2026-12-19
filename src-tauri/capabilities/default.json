@@ -1,17 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "QuotaRadar 主窗口权限",
+  "description": "QuotaRadar 主窗口权限：只保留前端实际调用的窗口操作（最小化 / 最大化 / 关闭到托盘 / 标题栏拖拽）",
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
-    "core:window:allow-start-dragging",
-    "notification:default"
+    "core:window:allow-start-dragging"
   ]
 }

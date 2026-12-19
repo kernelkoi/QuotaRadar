@@ -1,26 +1,41 @@
 version: 2
+# 每个 ecosystem 拆成两组：minor / patch 合并为一个 PR 并由 dependabot-auto-merge.yml 自动合并；
+# major 单独成 PR，需要人工确认后再合并，避免大版本升级在无人值守下直接进主干。
+# 新增分组时保持 minor / patch 组的名称以 minor-patch 结尾，自动合并按这个后缀识别（识别不出就不合并）。
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 2
     groups:
-      github-actions:
+      github-actions-minor-patch:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      github-actions-major:
+        patterns: ["*"]
+        update-types: ["major"]
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 2
     groups:
-      npm:
+      npm-minor-patch:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      npm-major:
+        patterns: ["*"]
+        update-types: ["major"]
   - package-ecosystem: "cargo"
     directory: "/src-tauri"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 1
+    open-pull-requests-limit: 2
     groups:
-      cargo:
+      cargo-minor-patch:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      cargo-major:
+        patterns: ["*"]
+        update-types: ["major"]

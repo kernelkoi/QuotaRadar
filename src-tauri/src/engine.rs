@@ -1,10 +1,10 @@
 use crate::events::{self, NewEvent};
-use crate::intelligence::{self, tokenusage};
+use crate::intelligence::{self, tokenusage, SourceResult};
 use crate::models::*;
-use crate::planner::{self, DayBudget, Pace, PlanEval, SamplePoint};
+use crate::planner::{self, DayBudget, Pace, PlanEval, RatioEstimate, SamplePoint};
 use crate::providers;
-use crate::storage::Store;
-use serde::{Deserialize, Serialize};
+use crate::storage::{SampleRow, Store};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -26,7 +26,16 @@ pub fn source_label(source: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+/// 某平台连续采集失败后的退避状态。
+#[derive(Clone, Debug, Default)]
+pub struct Backoff {
+    /// 连续失败次数（成功、关闭或未配置时清零）
+    pub streak: u32,
+    /// 下次允许自动采集的时间；手动刷新与保存设置触发的采集不受此限制
+    pub retry_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RuntimeState {
     pub providers: BTreeMap<String, ProviderRuntime>,
     pub intel_last_poll_at: Option<i64>,
@@ -35,6 +44,12 @@ pub struct RuntimeState {
     pub last_provider_cycle_at: Option<i64>,
     pub last_intel_cycle_at: Option<i64>,
     pub recheck_at: Option<i64>,
+    pub backoff: BTreeMap<String, Backoff>,
+    /// 保存设置后请求调度器立即执行一轮（由 run_*_cycle_if_due 消费，见 commands::save_settings）
+    pub force_provider_cycle: bool,
+    pub force_intel_cycle: bool,
+    /// 最近一次数据库完整性检查未通过时的问题描述；None 表示通过或尚未检查
+    pub db_integrity_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -55,14 +70,25 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(store: Store) -> Arc<Self> {
-        let mut settings: Settings = store
-            .get_kv("settings")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        // 旧版本默认使用跟随系统（system），现在统一迁移为浅色
-        if !matches!(settings.theme.as_str(), "light" | "dark") {
-            settings.theme = "light".into();
+        // 旧版本用单个 intel_first_sync_done 标记整体首次同步（仅当两个平台都成功时写入）；
+        // 迁移为按平台标记，避免迁移后被再次当作首次同步而漏掉新情报提醒。
+        if store.get_kv("intel_first_sync_done").is_some() {
+            for platform in [PLATFORM_CODEX, PLATFORM_AGY] {
+                store.set_kv(&first_sync_key(platform), "1");
+            }
+            store.delete_kv("intel_first_sync_done");
         }
+        let mut settings: Settings = match store.get_kv("settings").as_deref().map(serde_json::from_str::<Settings>) {
+            // 字段缺失由 serde(default) 兜底；走到这里说明 JSON 本身无法解析，只能回退默认值
+            Some(Err(e)) => {
+                crate::log::warning!("设置解析失败，已回退默认值：{e}");
+                Settings::default()
+            }
+            Some(Ok(s)) => s,
+            None => Settings::default(),
+        };
+        // 与保存时共用同一套校验：旧版本的 system 主题在此迁移为浅色，手改过的非法值也不会进入运行时
+        sanitize_settings(&mut settings);
         let client = reqwest::Client::builder()
             .user_agent(tokenusage::USER_AGENT)
             .build()
@@ -85,75 +111,105 @@ impl AppState {
         settings.plans.get(pool_id).cloned().unwrap_or_else(planner::default_plan)
     }
 
-    pub fn update_settings(&self, mut new_settings: Settings) -> Settings {
-        // 基础校验
-        new_settings.refresh_provider_minutes = new_settings.refresh_provider_minutes.clamp(1, 240);
-        new_settings.refresh_intel_minutes = new_settings.refresh_intel_minutes.clamp(5, 240);
-        if !matches!(new_settings.theme.as_str(), "light" | "dark") {
-            new_settings.theme = "light".into();
-        }
-        if !matches!(new_settings.agy_mode.as_str(), "cli" | "manual" | "mock" | "off") {
-            new_settings.agy_mode = "cli".into();
-        }
-        for plan in new_settings.plans.values_mut() {
-            sanitize_plan(plan);
-        }
-        *self.settings.write().unwrap() = new_settings.clone();
-        if let Ok(js) = serde_json::to_string(&new_settings) {
+    /// 在写锁内读取当前设置并就地修改：保证「读-改-写」原子，
+    /// 仅切换主题与保存整份设置并发时不会互相覆盖。修改后会统一规范化并在锁内持久化，
+    /// 避免并发保存时旧快照在锁外后写覆盖新值。
+    pub fn patch_settings(&self, patch: impl FnOnce(&mut Settings)) -> Settings {
+        let mut guard = self.settings.write().unwrap();
+        patch(&mut guard);
+        sanitize_settings(&mut guard);
+        if let Ok(js) = serde_json::to_string(&*guard) {
             self.store.set_kv("settings", &js);
         }
-        new_settings
+        guard.clone()
     }
 
-    /// 手动刷新：依次执行额度采集与情报采集（与调度周期共用同一把锁）。
+    /// 记录最近一次数据库完整性检查的结论。
+    /// 返回界面可见的状态是否变化（新发现问题、问题消失或描述改变），调用方据此决定是否提示。
+    pub fn set_db_integrity(&self, verdict: Result<(), String>) -> bool {
+        let mut rt = self.runtime.lock().unwrap();
+        let err = verdict.err();
+        let changed = rt.db_integrity_error != err;
+        rt.db_integrity_error = err;
+        changed
+    }
+
+    /// 手动刷新：用户主动触发，不受失败退避限制。
+    /// 依次执行额度采集与情报采集（与调度周期共用同一把锁）。
     /// 返回 (异常通知, 新情报)，由调用方统一派发通知。
     pub async fn refresh_now(&self) -> (Vec<Notice>, Vec<IntelItem>) {
         let _guard = self.cycle_lock.lock().await;
-        let notices = self.run_provider_cycle_inner().await;
+        let notices = self.run_provider_cycle_inner(true).await;
         let new_items = self.run_intel_cycle_inner().await;
         (notices, new_items)
     }
 
     pub async fn run_provider_cycle(&self) -> Vec<Notice> {
         let _guard = self.cycle_lock.lock().await;
-        self.run_provider_cycle_inner().await
+        self.run_provider_cycle_inner(true).await
     }
 
-    /// 仅当额度采集到期（或有待确认的二次采样）时才执行。
-    /// 拿到锁后重新检查到期时间，避免与手动刷新/保存设置触发的采集重复执行。
+    /// 仅当额度采集到期（或有待确认的二次采样、或保存设置后请求立即采集）时才执行。
+    /// 拿到锁后重新检查到期时间，避免与手动刷新重复执行。
     pub async fn run_provider_cycle_if_due(&self) -> Option<Vec<Notice>> {
         let _guard = self.cycle_lock.lock().await;
         let now = now_ts();
         let settings = self.settings();
-        let (last, recheck) = {
+        let (last, recheck, forced) = {
             let rt = self.runtime.lock().unwrap();
-            (rt.last_provider_cycle_at, rt.recheck_at)
+            (rt.last_provider_cycle_at, rt.recheck_at, rt.force_provider_cycle)
         };
-        let due = last
-            .map(|t| now - t >= settings.refresh_provider_minutes as i64 * 60)
-            .unwrap_or(true)
+        let due = forced
+            || last
+                .map(|t| now - t >= settings.refresh_provider_minutes as i64 * 60)
+                .unwrap_or(true)
             || recheck.map(|t| now >= t).unwrap_or(false);
         if !due {
             return None;
         }
-        Some(self.run_provider_cycle_inner().await)
+        // 强制标记只消费一次：本轮即是对保存设置的响应，且按“保存设置触发的采集不受退避限制”执行
+        self.runtime.lock().unwrap().force_provider_cycle = false;
+        Some(self.run_provider_cycle_inner(forced).await)
     }
 
-    async fn run_provider_cycle_inner(&self) -> Vec<Notice> {
+    /// `force=false` 为调度器的自动周期：处于失败退避期的平台跳过采集。
+    async fn run_provider_cycle_inner(&self, force: bool) -> Vec<Notice> {
         let now = now_ts();
         let settings = self.settings();
         let prev_snaps = self.store.load_pool_snapshots();
         let mut notices: Vec<Notice> = Vec::new();
         let mut needs_recheck = false;
 
+        let retry_at = |platform: &str| -> Option<i64> {
+            if force {
+                return None;
+            }
+            self.runtime
+                .lock()
+                .unwrap()
+                .backoff
+                .get(platform)
+                .filter(|b| now < b.retry_at)
+                .map(|b| b.retry_at)
+        };
+        let codex_retry = retry_at(PLATFORM_CODEX);
+        let agy_retry = retry_at(PLATFORM_AGY);
+
         // Codex（最长 25s）与 AGY（最长 45s）并行采集，缩短整体等待时间
         let (codex_res, agy_res) = tokio::join!(
-            providers::collect_codex(settings.codex_enabled),
-            providers::collect_agy(&settings, now)
+            collect_unless(codex_retry, providers::collect_codex(settings.codex_enabled)),
+            collect_unless(agy_retry, providers::collect_agy(&settings, now))
         );
-        let results = vec![codex_res, agy_res];
 
-        for mut res in results {
+        for (platform, retry_at, res) in [(PLATFORM_CODEX, codex_retry, codex_res), (PLATFORM_AGY, agy_retry, agy_res)] {
+            let Some(mut res) = res else {
+                // 退避中：沿用上次的失败状态与错误信息，只更新下次自动重试时间
+                let mut rt = self.runtime.lock().unwrap();
+                if let Some(entry) = rt.providers.get_mut(platform) {
+                    entry.next_retry_at = retry_at;
+                }
+                continue;
+            };
             let platform = res.platform.clone();
             let prev_rt = self.runtime.lock().unwrap().providers.get(&platform).cloned();
             let success_state = res.state == "ok" || res.state == "unconfigured";
@@ -204,6 +260,25 @@ impl AppState {
                 }
             }
 
+            // 失败退避：连续失败次数 +1 并顺延下次自动采集时间；成功 / 关闭 / 未配置则清零
+            let next_retry_at = if res.state == "error" {
+                let mut rt = self.runtime.lock().unwrap();
+                let b = rt.backoff.entry(platform.clone()).or_default();
+                b.streak += 1;
+                b.retry_at = now + backoff_secs(b.streak, settings.refresh_provider_minutes);
+                let (streak, retry_at) = (b.streak, b.retry_at);
+                drop(rt);
+                crate::log::warning!(
+                    "{platform} 采集失败（连续第 {streak} 次，{} 起自动重试）：{}",
+                    crate::local_time::fmt_local_minute(retry_at),
+                    res.message.as_deref().unwrap_or("未知原因")
+                );
+                Some(retry_at)
+            } else {
+                self.runtime.lock().unwrap().backoff.remove(&platform);
+                None
+            };
+
             let rt = ProviderRuntime {
                 platform: platform.clone(),
                 state: res.state.clone(),
@@ -214,6 +289,7 @@ impl AppState {
                 } else {
                     prev_rt.as_ref().and_then(|p| p.last_success_at)
                 },
+                next_retry_at,
             };
             self.runtime.lock().unwrap().providers.insert(platform, rt);
         }
@@ -223,8 +299,9 @@ impl AppState {
             rt.last_provider_cycle_at = Some(now);
             rt.recheck_at = if needs_recheck { Some(now + 15) } else { None };
         }
-        // 清理 60 天前的采样
+        // 清理 60 天前的采样与一年前的事件记录
         self.store.prune_samples(now - 60 * 86400);
+        self.store.prune_events(now - 365 * 86400);
         notices
     }
 
@@ -241,23 +318,24 @@ impl AppState {
         );
     }
 
-    pub async fn run_intel_cycle(&self) -> Vec<IntelItem> {
-        let _guard = self.cycle_lock.lock().await;
-        self.run_intel_cycle_inner().await
-    }
-
-    /// 仅当情报检查到期时才执行；拿到锁后重新检查，避免重复请求数据源。
+    /// 仅当情报检查到期（或保存设置后请求立即检查）时才执行；拿到锁后重新检查，避免重复请求数据源。
     pub async fn run_intel_cycle_if_due(&self) -> Option<Vec<IntelItem>> {
         let _guard = self.cycle_lock.lock().await;
         let now = now_ts();
         let settings = self.settings();
-        let last = self.runtime.lock().unwrap().last_intel_cycle_at;
-        let due = last
-            .map(|t| now - t >= settings.refresh_intel_minutes as i64 * 60)
-            .unwrap_or(true);
+        let (last, forced) = {
+            let rt = self.runtime.lock().unwrap();
+            (rt.last_intel_cycle_at, rt.force_intel_cycle)
+        };
+        let due = forced
+            || last
+                .map(|t| now - t >= settings.refresh_intel_minutes as i64 * 60)
+                .unwrap_or(true);
         if !due {
             return None;
         }
+        // 强制标记只消费一次：本轮即是对保存设置的响应
+        self.runtime.lock().unwrap().force_intel_cycle = false;
         Some(self.run_intel_cycle_inner().await)
     }
 
@@ -271,21 +349,8 @@ impl AppState {
             rt.intel_error = None;
             return vec![];
         }
-        let (items, errors) = intelligence::fetch_all(&self.client, true, now).await;
-        let first_sync = self.store.get_kv("intel_first_sync_done").is_none();
-        let mut new_items = Vec::new();
-        for item in items {
-            if first_sync {
-                let mut it = item.clone();
-                it.is_read = true; // 首次同步的历史消息全部标记已读，不弹通知
-                self.store.upsert_intel(&it);
-            } else if self.store.upsert_intel(&item) {
-                new_items.push(item);
-            }
-        }
-        if first_sync && errors.is_empty() {
-            self.store.set_kv("intel_first_sync_done", "1");
-        }
+        let results = intelligence::fetch_all(&self.client, true, now).await;
+        let (new_items, errors) = ingest_intel(&self.store, results);
         let mut rt = self.runtime.lock().unwrap();
         rt.last_intel_cycle_at = Some(now);
         rt.intel_last_poll_at = Some(now);
@@ -299,6 +364,62 @@ impl AppState {
     }
 }
 
+fn first_sync_key(platform: &str) -> String {
+    format!("intel_first_sync_done:{platform}")
+}
+
+/// 连续采集失败后的退避时长：首次失败按常规间隔重试，之后每次翻倍（2 / 4 / 8 倍采集间隔）。
+/// 上限取 30 分钟与一个采集间隔中的较大者：短间隔时避免 CLI 持续挂起或未安装时频繁拉起子进程；
+/// 长间隔（> 30 分钟）时退避不超过一个正常采集间隔，保证每个调度周期都会重试。
+/// 由于退避从失败时刻起算且不超过一个间隔，调度器按 `last_provider_cycle_at + interval` 唤醒时
+/// 必然已过 `retry_at`，无需单独为退避设置唤醒点。
+pub fn backoff_secs(streak: u32, interval_minutes: u32) -> i64 {
+    const CAP_SECS: i64 = 30 * 60;
+    let base = (interval_minutes as i64 * 60).max(1);
+    let factor = 1i64 << streak.saturating_sub(1).min(3);
+    (base * factor).min(CAP_SECS.max(base))
+}
+
+/// 平台处于失败退避期（retry_at 有值）时跳过采集，否则执行采集。
+async fn collect_unless<F: std::future::Future<Output = providers::CollectResult>>(
+    retry_at: Option<i64>,
+    collect: F,
+) -> Option<providers::CollectResult> {
+    if retry_at.is_some() {
+        None
+    } else {
+        Some(collect.await)
+    }
+}
+
+/// 将一次抓取结果落库，返回 (新情报, 错误)。
+/// 首次同步按平台记录：某平台第一次成功抓取时，其历史条目全部标记已读、不产生通知；
+/// 失败的平台不推进自己的首次同步状态，也不影响其他平台的新情报提醒。
+fn ingest_intel(store: &Store, results: Vec<SourceResult>) -> (Vec<IntelItem>, Vec<String>) {
+    let mut new_items = Vec::new();
+    let mut errors = Vec::new();
+    for r in results {
+        if let Some(e) = r.error {
+            errors.push(e);
+            continue;
+        }
+        let key = first_sync_key(&r.platform);
+        let first_sync = store.get_kv(&key).is_none();
+        for mut item in r.items {
+            if first_sync {
+                item.is_read = true; // 历史消息全部标记已读，不弹通知
+                store.upsert_intel(&item);
+            } else if store.upsert_intel(&item) {
+                new_items.push(item);
+            }
+        }
+        if first_sync {
+            store.set_kv(&key, "1");
+        }
+    }
+    (new_items, errors)
+}
+
 fn same_window_values(a: &[QuotaWindow], b: &[QuotaWindow]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
@@ -307,6 +428,30 @@ fn same_window_values(a: &[QuotaWindow], b: &[QuotaWindow]) -> bool {
                 && x.resets_at == y.resets_at
                 && x.window_minutes == y.window_minutes
         })
+}
+
+/// 手动窗口时长上限（30 天），与前端输入框 max 保持一致。
+pub const MAX_MANUAL_WINDOW_MINUTES: i64 = 30 * 1440;
+
+/// 规范化设置：加载旧库与保存新设置共用同一套校验，保证运行时设置始终合法。
+pub fn sanitize_settings(s: &mut Settings) {
+    s.refresh_provider_minutes = s.refresh_provider_minutes.clamp(1, 240);
+    s.refresh_intel_minutes = s.refresh_intel_minutes.clamp(5, 240);
+    if !matches!(s.theme.as_str(), "light" | "dark") {
+        s.theme = "light".into();
+    }
+    if !matches!(s.agy_mode.as_str(), "cli" | "manual" | "mock" | "off") {
+        s.agy_mode = "cli".into();
+    }
+    // 手动窗口时长限制在 1 分钟 ~ 30 天：过大的值会让每日预算表行数随分钟数线性膨胀
+    for v in [&mut s.agy_manual.short_window_minutes, &mut s.agy_manual.weekly_window_minutes] {
+        if let Some(m) = v.as_mut() {
+            *m = (*m).clamp(1, MAX_MANUAL_WINDOW_MINUTES);
+        }
+    }
+    for plan in s.plans.values_mut() {
+        sanitize_plan(plan);
+    }
 }
 
 pub fn sanitize_plan(plan: &mut PlanConfig) {
@@ -352,6 +497,8 @@ pub struct PoolView {
     pub data_status_text: String,
     pub windows: Vec<WindowView>,
     pub intel_alert: Option<IntelItem>,
+    /// 5 小时额度 ↔ 周额度的换算估算（仅真实采集、两个窗口都存在且样本足够时给出）
+    pub ratio_estimate: Option<RatioEstimate>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -363,6 +510,8 @@ pub struct RuntimeView {
     pub last_provider_cycle_at: Option<i64>,
     pub last_intel_cycle_at: Option<i64>,
     pub recheck_pending: bool,
+    /// 数据库完整性检查未通过时的问题描述，界面据此显示提示；null 表示通过或尚未检查
+    pub db_integrity_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -373,11 +522,9 @@ pub struct CreditLink {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Dashboard {
-    pub now: i64,
     pub settings: Settings,
     pub runtime: RuntimeView,
     pub pools: Vec<PoolView>,
-    pub intel_latest: Vec<IntelItem>,
     pub unread_count: i64,
     pub events: Vec<EventItem>,
     pub credits: Vec<CreditLink>,
@@ -412,6 +559,38 @@ fn window_order_rank(w: &QuotaWindow) -> (u8, i64) {
     (rank, -w.window_minutes.unwrap_or(0))
 }
 
+/// 换算估算的回看时长（秒）。采样保留 60 天，这里取 30 天，兼顾样本量与查询开销。
+const RATIO_LOOKBACK_SECS: i64 = 30 * 86400;
+
+/// 把同一额度池的 5 小时与周窗口采样按采集时刻配对（同一次快照的两个窗口共用 captured_at）。
+/// 只保留真实采集的采样，模拟数据不参与估算。
+fn pair_window_samples(short: &[SampleRow], weekly: &[SampleRow]) -> Vec<planner::RatioPair> {
+    let mut out = Vec::new();
+    let mut j = 0usize;
+    for s in short {
+        if !s.is_real {
+            continue;
+        }
+        while j < weekly.len() && weekly[j].captured_at < s.captured_at {
+            j += 1;
+        }
+        if j >= weekly.len() {
+            break;
+        }
+        let w = &weekly[j];
+        if w.captured_at == s.captured_at && w.is_real {
+            out.push(planner::RatioPair {
+                captured_at: s.captured_at,
+                short_used_percent: s.used_percent,
+                short_resets_at: s.resets_at,
+                weekly_used_percent: w.used_percent,
+                weekly_resets_at: w.resets_at,
+            });
+        }
+    }
+    out
+}
+
 pub fn build_dashboard(state: &AppState) -> Dashboard {
     let now = now_ts();
     let settings = state.settings();
@@ -419,14 +598,12 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     let mut pools_out: Vec<PoolView> = Vec::new();
     let recent_since = now - 24 * 3600;
 
-    let latest_intel = state.store.list_intel(None, false, 6);
-
     for snap in state.store.load_pool_snapshots() {
         // 平台被禁用时不展示
         if snap.platform == PLATFORM_CODEX && !settings.codex_enabled {
             continue;
         }
-        if snap.platform == PLATFORM_AGY && (settings.agy_mode == "off" || settings.agy_mode == "unconfigured") {
+        if snap.platform == PLATFORM_AGY && settings.agy_mode == "off" {
             continue;
         }
         let plan = state.plan_for(&settings, &snap.pool_id);
@@ -477,6 +654,19 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
         // 近 48 小时内的官方重置类公告 → 平台卡片提醒（不含仅发放重置卡或未分类公告）
         let intel_alert = state.store.latest_reset_alert(&snap.platform, now - 48 * 3600);
 
+        // 5 小时与周额度的换算估算：仅真实采集、两个窗口都存在时计算；样本不足时为 None
+        let ratio_estimate = if snap.is_real
+            && snap.windows.iter().any(|w| w.kind == "short")
+            && snap.windows.iter().any(|w| w.kind == "weekly")
+        {
+            let since = now - RATIO_LOOKBACK_SECS;
+            let short = state.store.samples(&snap.platform, &snap.pool_id, "short", since);
+            let weekly = state.store.samples(&snap.platform, &snap.pool_id, "weekly", since);
+            planner::estimate_ratio(&pair_window_samples(&short, &weekly))
+        } else {
+            None
+        };
+
         pools_out.push(PoolView {
             source_label: source_label(&snap.source).to_string(),
             snapshot: snap,
@@ -484,6 +674,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             data_status_text,
             windows: windows_out,
             intel_alert,
+            ratio_estimate,
         });
     }
     // 固定展示顺序：Codex 在前，Antigravity 在后
@@ -507,14 +698,13 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             message: Some(format!("{label} 尚未采集")),
             last_attempt_at: None,
             last_success_at: None,
+            next_retry_at: None,
         });
         providers_view.push(entry);
     }
 
     Dashboard {
-        now,
         unread_count: state.store.unread_count(),
-        intel_latest: latest_intel,
         events: state.store.list_events(None, 30),
         credits: vec![
             CreditLink { label: "Codex 重置公告 · Data: tokenusage.dev".into(), url: tokenusage::CREDIT_CODEX.into() },
@@ -528,13 +718,14 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             last_provider_cycle_at: rt.last_provider_cycle_at,
             last_intel_cycle_at: rt.last_intel_cycle_at,
             recheck_pending: rt.recheck_at.map(|t| t > now).unwrap_or(false),
+            db_integrity_error: rt.db_integrity_error,
         },
         settings,
         pools: pools_out,
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CurvePoint {
     pub ts: i64,
     pub plan_remaining: f64,
@@ -550,10 +741,27 @@ pub struct PlannerSample {
     pub is_real: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct WindowRef {
-    pub kind: String,
-    pub label: String,
+fn planner_sample(r: &SampleRow) -> PlannerSample {
+    PlannerSample {
+        captured_at: r.captured_at,
+        used_percent: r.used_percent,
+        remaining_percent: r.remaining_percent,
+        resets_at: r.resets_at,
+        source: r.source.clone(),
+        is_real: r.is_real,
+    }
+}
+
+/// 一个周期的计划剩余曲线：从周期起点到重置时间均分 60 段（61 个点）。
+fn plan_curve(cfg: &PlanConfig, resets_at: i64, window_minutes: i64) -> Vec<CurvePoint> {
+    let dur = window_minutes as i64 * 60;
+    let start = resets_at - dur;
+    (0..=60)
+        .map(|i| {
+            let p = i as f64 / 60.0;
+            CurvePoint { ts: start + (p * dur as f64) as i64, plan_remaining: planner::plan_remaining_at(cfg, p) }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -573,7 +781,6 @@ pub struct PlannerView {
     pub samples: Vec<PlannerSample>,
     pub daily_budgets: Vec<DayBudget>,
     pub events: Vec<EventItem>,
-    pub windows: Vec<WindowRef>,
 }
 
 pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<PlannerView, String> {
@@ -610,27 +817,10 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
 
     let (curve, samples) = match (w.window_minutes, w.resets_at) {
         (Some(mins), Some(resets)) => {
-            let dur = mins as i64 * 60;
-            let start = resets - dur;
-            let mut curve = Vec::new();
-            for i in 0..=60 {
-                let p = i as f64 / 60.0;
-                curve.push(CurvePoint { ts: start + (p * dur as f64) as i64, plan_remaining: planner::plan_remaining_at(&plan, p) });
-            }
             // 当前窗口内的采样；Codex 短窗口的 resetsAt 每次采集会顺延，采样时间可能比窗口起点早几秒
-            let window_samples: Vec<PlannerSample> = samples_all
-                .iter()
-                .filter(|s| s.captured_at >= start - 120)
-                .map(|s| PlannerSample {
-                    captured_at: s.captured_at,
-                    used_percent: s.used_percent,
-                    remaining_percent: s.remaining_percent,
-                    resets_at: s.resets_at,
-                    source: s.source.clone(),
-                    is_real: s.is_real,
-                })
-                .collect();
-            (curve, window_samples)
+            let start = resets - mins * 60;
+            let window_samples: Vec<PlannerSample> = samples_all.iter().filter(|s| s.captured_at >= start - 120).map(planner_sample).collect();
+            (plan_curve(&plan, resets, mins), window_samples)
         }
         _ => (vec![], vec![]),
     };
@@ -659,7 +849,83 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         samples,
         daily_budgets,
         events,
-        windows: snap.windows.iter().map(|x| WindowRef { kind: x.kind.clone(), label: x.label.clone() }).collect(),
+    })
+}
+
+/// 「近 N 天」跨周期视图：`get_history` 返回。回看最近一个窗口时长内的采样，不受当前周期限制，
+/// 供规划图在重置后仍能看到完整的历史曲线。
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryView {
+    pub now: i64,
+    pub platform: String,
+    pub pool_id: String,
+    pub pool_label: String,
+    pub source: String,
+    pub is_real: bool,
+    pub window_kind: String,
+    pub window_minutes: Option<i64>,
+    /// 回看起点（now − 窗口时长，不超过采样保留期）
+    pub since: i64,
+    /// 回看范围内该池该窗口的全部采样，按时间升序
+    pub samples: Vec<PlannerSample>,
+    /// 各周期的计划剩余曲线，按时间升序、互不重叠；没有重置时间或窗口时长的周期为空数组
+    pub curves: Vec<Vec<CurvePoint>>,
+}
+
+/// 采样保留期（秒），与采集周期末的清理一致。
+const SAMPLE_RETENTION_SECS: i64 = 60 * 86400;
+
+/// 历史视图最多返回的周期（计划曲线段）数，避免异常数据把响应撑大。
+const HISTORY_MAX_CYCLES: usize = 64;
+
+/// 「近 N 天」的回看时长：窗口时长；缺少时长时按 7 天；不超过采样保留期。
+fn history_span_secs(window_minutes: Option<i64>) -> i64 {
+    window_minutes.filter(|m| *m > 0).map(|m| m * 60).unwrap_or(7 * 86400).min(SAMPLE_RETENTION_SECS)
+}
+
+pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<HistoryView, String> {
+    let now = now_ts();
+    let settings = state.settings();
+    let snaps = state.store.load_pool_snapshots();
+    let snap = snaps
+        .iter()
+        .find(|s| s.platform == platform && s.pool_id == pool_id)
+        .ok_or_else(|| "未找到该额度池的采集数据".to_string())?;
+    let w = snap
+        .windows
+        .iter()
+        .find(|w| w.kind == window_kind)
+        .ok_or_else(|| "该额度池没有此窗口".to_string())?;
+    let plan = state.plan_for(&settings, &snap.pool_id);
+    let since = now - history_span_secs(w.window_minutes);
+    let rows = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, since);
+    let cycle_samples: Vec<planner::CycleSample> = rows
+        .iter()
+        .map(|r| planner::CycleSample { captured_at: r.captured_at, resets_at: r.resets_at, window_minutes: r.window_minutes })
+        .collect();
+    // 每条采样所属周期在前端由曲线段的起止时间反推，这里只需要周期列表
+    let (_index, cycles) = planner::group_by_cycle(&cycle_samples);
+    // 历史周期沿用当前策略绘制计划曲线（没有保存各周期当时的策略）
+    let curves: Vec<Vec<CurvePoint>> = cycles
+        .iter()
+        .skip(cycles.len().saturating_sub(HISTORY_MAX_CYCLES))
+        .map(|c| match (c.resets_at, c.window_minutes) {
+            (Some(r), Some(m)) if m > 0 => plan_curve(&plan, r, m),
+            _ => vec![],
+        })
+        .collect();
+    Ok(HistoryView {
+        now,
+        platform: snap.platform.clone(),
+        pool_id: snap.pool_id.clone(),
+        pool_label: snap.pool_label.clone(),
+        source: snap.source.clone(),
+        is_real: snap.is_real,
+        window_kind: w.kind.clone(),
+        window_minutes: w.window_minutes,
+        since,
+        samples: rows.iter().map(planner_sample).collect(),
+        curves,
     })
 }
 
@@ -673,6 +939,11 @@ pub async fn sleep_or_wake(state: &Arc<AppState>, secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试里整份替换设置。生产代码走 patch_settings：主题只由 set_theme 修改，不被整份提交覆盖。
+    fn replace_settings(state: &AppState, s: Settings) -> Settings {
+        state.patch_settings(|cur| *cur = s)
+    }
 
     #[tokio::test]
     async fn manual_agy_pipeline_builds_dashboard_and_planner() {
@@ -689,7 +960,7 @@ mod tests {
             weekly_resets_at: Some(now + 4 * 86400),
             weekly_window_minutes: Some(10080),
         };
-        state.update_settings(s);
+        replace_settings(&state,s);
 
         let res = providers::collect_agy(&state.settings(), now).await;
         assert_eq!(res.state, "ok");
@@ -717,7 +988,7 @@ mod tests {
         // 启用临时加速：计划剩余应更低，但应急储备仍为 5%
         let mut s2 = state.settings();
         s2.plans.entry("agy:default".into()).or_insert_with(planner::default_plan).temp_boost = true;
-        state.update_settings(s2);
+        replace_settings(&state,s2);
         let pv2 = build_planner_view(&state, "agy", "agy:default", "weekly").unwrap();
         assert!(pv2.plan.temp_boost);
         assert!(pv2.eval.as_ref().unwrap().plan_remaining < before);
@@ -735,7 +1006,7 @@ mod tests {
         plan.reserve_percent = 99.0;
         plan.deviation_threshold_percent = -3.0;
         s.plans.insert("codex:codex".into(), plan);
-        let saved = state.update_settings(s);
+        let saved = replace_settings(&state,s);
         assert_eq!(saved.refresh_intel_minutes, 5);
         assert_eq!(saved.refresh_provider_minutes, 1);
         let p = &saved.plans["codex:codex"];
@@ -792,6 +1063,162 @@ mod tests {
         assert!((burn - 3.0).abs() < 0.1, "burn={burn}");
     }
 
+    fn dual_window_snapshot(captured_at: i64, short_used: f64, weekly_used: f64, short_reset: i64, weekly_reset: i64) -> PoolSnapshot {
+        PoolSnapshot {
+            platform: "codex".into(),
+            pool_id: "codex:codex".into(),
+            pool_label: "Codex".into(),
+            plan_type: Some("plus".into()),
+            account_hint: None,
+            windows: vec![
+                QuotaWindow {
+                    kind: "short".into(),
+                    label: "5 小时额度".into(),
+                    used_percent: short_used,
+                    remaining_percent: 100.0 - short_used,
+                    window_minutes: Some(300),
+                    resets_at: Some(short_reset),
+                },
+                QuotaWindow {
+                    kind: "weekly".into(),
+                    label: "周额度".into(),
+                    used_percent: weekly_used,
+                    remaining_percent: 100.0 - weekly_used,
+                    window_minutes: Some(10080),
+                    resets_at: Some(weekly_reset),
+                },
+            ],
+            reset_credits: None,
+            captured_at,
+            source: "codex-app-server".into(),
+            is_real: true,
+            status: "ok".into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn dashboard_estimates_short_to_weekly_ratio_from_real_samples() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let short_reset = now + 2 * 3600;
+        let weekly_reset = now + 5 * 86400;
+        // 同一 5 小时周期内：5 小时已用 0 → 40，周已用 10 → 18（Δ比 0.2）；
+        // 之后 5 小时窗口重置（重置时间变化）的区间不计入
+        for (dt, s, w, sr) in [
+            (3 * 3600, 0.0, 10.0, short_reset - 3600),
+            (2 * 3600, 20.0, 14.0, short_reset - 3600),
+            (3600, 40.0, 18.0, short_reset - 3600),
+            (600, 5.0, 18.0, short_reset),
+        ] {
+            state.store.save_pool_snapshot(&dual_window_snapshot(now - dt, s, w, sr, weekly_reset));
+        }
+        let d = build_dashboard(&state);
+        let est = d.pools[0].ratio_estimate.as_ref().expect("ratio estimate should be available");
+        assert!((est.ratio - 0.2).abs() < 1e-9, "ratio={}", est.ratio);
+        assert!((est.short_span_pp - 40.0).abs() < 1e-9);
+        assert!((est.weekly_span_pp - 8.0).abs() < 1e-9);
+        assert_eq!(est.interval_count, 2);
+    }
+
+    #[test]
+    fn dashboard_ratio_skips_mock_data() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let short_reset = now + 2 * 3600;
+        let weekly_reset = now + 5 * 86400;
+        for (dt, s, w) in [(2 * 3600, 0.0, 10.0), (3600, 40.0, 18.0)] {
+            let mut snap = dual_window_snapshot(now - dt, s, w, short_reset, weekly_reset);
+            snap.source = "mock".into();
+            snap.is_real = false;
+            state.store.save_pool_snapshot(&snap);
+        }
+        let d = build_dashboard(&state);
+        assert!(d.pools[0].ratio_estimate.is_none(), "mock data must not be used for ratio estimation");
+    }
+
+    fn weekly_snapshot(pool_id: &str, captured_at: i64, remaining: f64, resets_at: i64, window_minutes: Option<i64>) -> PoolSnapshot {
+        PoolSnapshot {
+            platform: "codex".into(),
+            pool_id: pool_id.into(),
+            pool_label: "Test".into(),
+            plan_type: None,
+            account_hint: None,
+            windows: vec![QuotaWindow {
+                kind: "weekly".into(),
+                label: "周额度".into(),
+                used_percent: 100.0 - remaining,
+                remaining_percent: remaining,
+                window_minutes,
+                resets_at: Some(resets_at),
+            }],
+            reset_credits: None,
+            captured_at,
+            source: "codex-app-server".into(),
+            is_real: true,
+            status: "ok".into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn history_view_spans_cycles_with_one_curve_per_cycle() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let w = 7 * 86400;
+        // 当前周期起点在 3 天前、4 天后重置；上一周期的重置时间再往前 7 天
+        let cur_resets = now + 4 * 86400;
+        let prev_resets = cur_resets - w;
+        for (captured, remaining, resets) in [
+            (now - 8 * 86400, 95.0, prev_resets), // 早于回看起点
+            (now - 6 * 86400, 90.0, prev_resets),
+            (now - 5 * 86400, 40.0, prev_resets),
+            (now - 3 * 86400 + 60, 100.0, cur_resets),
+            (now - 60, 70.0, cur_resets),
+        ] {
+            state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", captured, remaining, resets, Some(w / 60)));
+        }
+        let h = build_history_view(&state, "codex", "codex:codex", "weekly").unwrap();
+        assert!((h.since - (now - w)).abs() <= 5, "since={}", h.since);
+        // 早于回看起点的采样不返回；其余按时间升序，带各自周期的重置时间
+        assert_eq!(h.samples.len(), 4);
+        assert!(h.samples.windows(2).all(|p| p[0].captured_at <= p[1].captured_at));
+        assert_eq!(h.samples[0].resets_at, Some(prev_resets));
+        assert_eq!(h.samples[3].resets_at, Some(cur_resets));
+        // 两个周期各一条曲线：起点为各自周期起点，终点为重置时间
+        assert_eq!(h.curves.len(), 2);
+        for (i, resets) in [prev_resets, cur_resets].iter().enumerate() {
+            let c = &h.curves[i];
+            assert_eq!(c.len(), 61);
+            assert_eq!((c[0].ts, c[60].ts), (resets - w, *resets));
+            assert!((c[0].plan_remaining - 100.0).abs() < 1e-6);
+            assert!((c[60].plan_remaining - 5.0).abs() < 1e-6);
+        }
+        assert!(h.is_real);
+        assert_eq!(h.window_minutes, Some(10080));
+        // 不存在的额度池 / 窗口
+        assert!(build_history_view(&state, "codex", "nope", "weekly").is_err());
+        assert!(build_history_view(&state, "codex", "codex:codex", "short").is_err());
+    }
+
+    #[test]
+    fn history_view_handles_missing_window_info() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        // 当前窗口缺少时长：按 7 天回看；采样没有时长 → 周期不生成曲线
+        state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", now - 60, 50.0, now + 86400, None));
+        state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", now - 8 * 86400, 50.0, now - 7 * 86400, None));
+        let h = build_history_view(&state, "codex", "codex:codex", "weekly").unwrap();
+        assert_eq!(h.window_minutes, None);
+        assert!((h.since - (now - 7 * 86400)).abs() <= 5);
+        assert_eq!(h.samples.len(), 1);
+        assert_eq!(h.curves, vec![Vec::<CurvePoint>::new()]);
+        // 回看时长：缺少或非法时按 7 天，不超过采样保留期
+        assert_eq!(history_span_secs(None), 7 * 86400);
+        assert_eq!(history_span_secs(Some(0)), 7 * 86400);
+        assert_eq!(history_span_secs(Some(90 * 1440)), 60 * 86400);
+    }
+
     #[tokio::test]
     async fn disabling_platform_keeps_sample_history() {
         let state = AppState::new(Store::open_memory().unwrap());
@@ -802,7 +1229,7 @@ mod tests {
         let mut s = Settings::default();
         s.codex_enabled = false;
         s.agy_mode = "off".into();
-        state.update_settings(s);
+        replace_settings(&state,s);
         state.run_provider_cycle().await;
         assert_eq!(state.store.samples("codex", "codex:codex", "short", 0).len(), 1);
         assert!(state.store.load_pool_snapshots().is_empty());
@@ -823,7 +1250,7 @@ mod tests {
             weekly_resets_at: None,
             weekly_window_minutes: Some(10080),
         };
-        state.update_settings(s);
+        replace_settings(&state,s);
         let mut prev = providers::agy::manual_snapshot(&state.settings().agy_manual, now - 3600).unwrap();
         prev.captured_at = now - 3600;
         state.store.save_pool_snapshot(&prev);
@@ -837,7 +1264,7 @@ mod tests {
         // 手动内容变化后更新采集时间，仍不写入历史采样
         let mut s2 = state.settings();
         s2.agy_manual.short_remaining_percent = Some(60.0);
-        state.update_settings(s2);
+        replace_settings(&state,s2);
         state.run_provider_cycle().await;
         let snaps2 = state.store.load_pool_snapshots();
         assert!(snaps2[0].captured_at >= now);
@@ -851,7 +1278,7 @@ mod tests {
         let mut s = Settings::default();
         s.codex_enabled = false;
         s.agy_mode = "off".into();
-        state.update_settings(s);
+        replace_settings(&state,s);
         // 写入一份旧快照，但平台已禁用 → 不应展示
         let snap = providers::agy::mock_snapshot(now).unwrap();
         state.store.save_pool_snapshot(&snap);
@@ -866,7 +1293,7 @@ mod tests {
         let mut s = Settings::default();
         s.codex_enabled = false;
         s.agy_mode = "cli".into();
-        state.update_settings(s);
+        replace_settings(&state,s);
         let make = |pool_id: &str, label: &str| {
             let mut snap = test_snapshot("agy", pool_id, "agy-cli", now, 60.0, now + 86400, 300);
             snap.pool_label = label.into();
@@ -899,5 +1326,277 @@ mod tests {
         store.set_kv("settings", &serde_json::to_string(&old).unwrap());
         let state = AppState::new(store);
         assert_eq!(state.settings().theme, "light");
+    }
+
+    #[test]
+    fn settings_with_missing_fields_keep_user_values() {
+        let store = Store::open_memory().unwrap();
+        // 旧版本写入的设置：缺少后来新增的字段（temp_boost、agy_manual 等）
+        store.set_kv(
+            "settings",
+            r#"{"refresh_provider_minutes":30,"refresh_intel_minutes":5,"notifications":{"enabled":false,"intel_new":false,"anomaly":false},"theme":"light","codex_enabled":false,"agy_mode":"manual","tokenusage_enabled":false,"plans":{"codex:codex":{"mode":"uniform","phases":[],"reserve_percent":10,"deviation_threshold_percent":3}}}"#,
+        );
+        let state = AppState::new(store);
+        let s = state.settings();
+        assert_eq!(s.refresh_provider_minutes, 30);
+        assert!(!s.notifications.enabled);
+        assert!(!s.codex_enabled);
+        assert_eq!(s.agy_manual, AgyManual::default());
+        // 自定义策略保留，缺失的阶段补默认值
+        let plan = &s.plans["codex:codex"];
+        assert_eq!(plan.mode, "uniform");
+        assert_eq!(plan.reserve_percent, 10.0);
+        assert_eq!(plan.deviation_threshold_percent, 3.0);
+        assert_eq!(plan.phases.len(), 3);
+        assert!(!plan.temp_boost);
+    }
+
+    #[test]
+    fn invalid_values_in_stored_settings_are_sanitized_on_load() {
+        let store = Store::open_memory().unwrap();
+        // 手改过的库：采集间隔为 0 会让调度器每秒采集一轮，主题与模式也不再合法
+        store.set_kv(
+            "settings",
+            r#"{"refresh_provider_minutes":0,"refresh_intel_minutes":1,"notifications":{"enabled":true,"intel_new":true,"anomaly":true},"theme":"system","codex_enabled":true,"agy_mode":"unconfigured","agy_manual":{"short_remaining_percent":null,"short_resets_at":null,"short_window_minutes":null,"weekly_remaining_percent":null,"weekly_resets_at":null,"weekly_window_minutes":null},"tokenusage_enabled":true,"plans":{}}"#,
+        );
+        let s = AppState::new(store).settings();
+        assert_eq!(s.refresh_provider_minutes, 1);
+        assert_eq!(s.refresh_intel_minutes, 5);
+        assert_eq!(s.theme, "light");
+        assert_eq!(s.agy_mode, "cli");
+    }
+
+    fn intel(platform: &str, post_id: &str) -> IntelItem {
+        let now = now_ts();
+        IntelItem {
+            uid: format!("tokenusage:{platform}:{post_id}"),
+            source: "tokenusage.dev".into(),
+            platform: platform.into(),
+            post_id: post_id.into(),
+            url: format!("https://x.com/i/status/{post_id}"),
+            event_type: "official_reset".into(),
+            reset_type: Some("automatic".into()),
+            title: "t".into(),
+            summary: "s".into(),
+            posted_at: now,
+            discovered_at: now,
+            credibility: "official_relayed".into(),
+            is_read: false,
+        }
+    }
+
+    fn source(platform: &str, post_ids: &[&str]) -> SourceResult {
+        SourceResult {
+            platform: platform.into(),
+            items: post_ids.iter().map(|id| intel(platform, id)).collect(),
+            error: None,
+        }
+    }
+
+    fn failed(platform: &str) -> SourceResult {
+        SourceResult { platform: platform.into(), items: vec![], error: Some("boom".into()) }
+    }
+
+    #[test]
+    fn intel_first_sync_is_tracked_per_platform() {
+        let store = Store::open_memory().unwrap();
+        // 第一轮：Codex 成功、Antigravity 失败
+        let (new, errors) = ingest_intel(&store, vec![source("codex", &["1"]), failed("agy")]);
+        assert!(new.is_empty(), "首次同步的历史消息不产生新情报");
+        assert_eq!(errors.len(), 1);
+        assert!(store.get_kv(&first_sync_key("codex")).is_some());
+        assert!(store.get_kv(&first_sync_key("agy")).is_none());
+        assert_eq!(store.unread_count(), 0);
+
+        // 第二轮：Antigravity 仍失败，Codex 出现新公告 —— 必须照常提醒，不能被另一平台的失败吞掉
+        let (new, _) = ingest_intel(&store, vec![source("codex", &["1", "2"]), failed("agy")]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].post_id, "2");
+        assert_eq!(store.unread_count(), 1);
+
+        // Antigravity 首次成功：其历史条目全部标记已读
+        let (new, errors) = ingest_intel(&store, vec![source("agy", &["9"])]);
+        assert!(new.is_empty() && errors.is_empty());
+        assert!(store.get_kv(&first_sync_key("agy")).is_some());
+        assert_eq!(store.unread_count(), 1);
+        // 之后 Antigravity 的新条目正常提醒
+        let (new, _) = ingest_intel(&store, vec![source("agy", &["9", "10"])]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].post_id, "10");
+    }
+
+    #[test]
+    fn legacy_first_sync_marker_migrates_per_platform() {
+        let store = Store::open_memory().unwrap();
+        store.set_kv("intel_first_sync_done", "1");
+        let state = AppState::new(store);
+        assert!(state.store.get_kv("intel_first_sync_done").is_none());
+        for platform in [PLATFORM_CODEX, PLATFORM_AGY] {
+            assert!(state.store.get_kv(&first_sync_key(platform)).is_some());
+        }
+        // 迁移后不再被视为首次同步：新条目照常进入提醒列表
+        let (new, _) = ingest_intel(&state.store, vec![source("codex", &["1"])]);
+        assert_eq!(new.len(), 1);
+    }
+
+    #[test]
+    fn saving_settings_keeps_theme_owned_by_set_theme() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        // 与 commands::save_settings / set_theme 相同的调用方式：先切到深色，再保存一份带着旧主题的整份设置
+        state.patch_settings(|s| s.theme = "dark".into());
+        let mut stale_form = state.settings();
+        stale_form.theme = "light".into();
+        stale_form.refresh_provider_minutes = 15;
+        let saved = state.patch_settings(|s| {
+            stale_form.theme = s.theme.clone();
+            *s = stale_form;
+        });
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(saved.refresh_provider_minutes, 15);
+        assert_eq!(state.settings().theme, "dark");
+    }
+
+    #[test]
+    fn backoff_grows_then_caps() {
+        // 首次失败按常规间隔重试，之后 2 / 4 / 8 倍，上限 30 分钟
+        assert_eq!(backoff_secs(1, 5), 300);
+        assert_eq!(backoff_secs(2, 5), 600);
+        assert_eq!(backoff_secs(3, 5), 1200);
+        assert_eq!(backoff_secs(4, 5), 1800);
+        assert_eq!(backoff_secs(9, 5), 1800);
+        assert_eq!(backoff_secs(2, 1), 120);
+        assert_eq!(backoff_secs(3, 30), 1800);
+        // 长间隔（> 30 分钟）：退避上限为一个采集间隔，不会被 30 分钟截短，也不超过一个间隔
+        assert_eq!(backoff_secs(1, 60), 3600);
+        assert_eq!(backoff_secs(4, 60), 3600);
+        assert_eq!(backoff_secs(1, 240), 14400);
+        assert_eq!(backoff_secs(4, 240), 14400);
+    }
+
+    #[test]
+    fn manual_window_minutes_are_clamped() {
+        let mut s = Settings::default();
+        s.agy_manual.short_window_minutes = Some(0);
+        s.agy_manual.weekly_window_minutes = Some(999_999_999);
+        sanitize_settings(&mut s);
+        assert_eq!(s.agy_manual.short_window_minutes, Some(1));
+        assert_eq!(s.agy_manual.weekly_window_minutes, Some(MAX_MANUAL_WINDOW_MINUTES));
+        // 未填写时保持 None，由来源层使用默认值
+        s.agy_manual.short_window_minutes = None;
+        sanitize_settings(&mut s);
+        assert_eq!(s.agy_manual.short_window_minutes, None);
+    }
+
+    /// 测试期间临时设置环境变量，结束时恢复，避免影响其他用例。
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_platform_backs_off_until_forced() {
+        // 指向不存在的可执行文件 → 采集必然失败且不会真的拉起子进程
+        let _guard = EnvGuard { key: "ANTIGRAVITY_CLI_PATH", prev: std::env::var("ANTIGRAVITY_CLI_PATH").ok() };
+        std::env::set_var("ANTIGRAVITY_CLI_PATH", r"Z:\nonexistent\agy.exe");
+
+        let state = AppState::new(Store::open_memory().unwrap());
+        let mut s = Settings::default();
+        s.codex_enabled = false;
+        s.agy_mode = "cli".into();
+        replace_settings(&state,s);
+
+        // 手动刷新：立即尝试并失败，安排 5 分钟后重试
+        state.run_provider_cycle().await;
+        let first = state.runtime.lock().unwrap().providers["agy"].clone();
+        assert_eq!(first.state, "error");
+        let attempt_at = first.last_attempt_at.unwrap();
+        assert_eq!(first.next_retry_at, Some(attempt_at + 300));
+        assert_eq!(state.runtime.lock().unwrap().backoff["agy"].streak, 1);
+
+        // 自动周期：处于退避期 → 不发起采集，状态、错误信息与尝试时间保持不变
+        state.run_provider_cycle_inner(false).await;
+        let skipped = state.runtime.lock().unwrap().providers["agy"].clone();
+        assert_eq!(skipped.last_attempt_at, first.last_attempt_at, "退避期内不应再次尝试");
+        assert_eq!(skipped.message, first.message);
+        assert_eq!(skipped.next_retry_at, first.next_retry_at);
+        assert_eq!(state.runtime.lock().unwrap().backoff["agy"].streak, 1);
+
+        // 退避期内由保存设置触发（force_provider_cycle）：必须立即重试，而不是被退避跳过
+        state.runtime.lock().unwrap().force_provider_cycle = true;
+        assert!(state.run_provider_cycle_if_due().await.is_some());
+        let forced = state.runtime.lock().unwrap().providers["agy"].clone();
+        assert!(forced.last_attempt_at >= first.last_attempt_at);
+        assert_eq!(forced.next_retry_at, Some(forced.last_attempt_at.unwrap() + 600));
+        assert_eq!(state.runtime.lock().unwrap().backoff["agy"].streak, 2, "强制采集应绕过退避并真实尝试");
+
+        // 手动刷新不受退避限制：再次尝试并累计失败次数，退避时间翻倍
+        state.run_provider_cycle().await;
+        let second = state.runtime.lock().unwrap().providers["agy"].clone();
+        assert!(second.last_attempt_at >= forced.last_attempt_at);
+        assert_eq!(second.next_retry_at, Some(second.last_attempt_at.unwrap() + 1200));
+        assert_eq!(state.runtime.lock().unwrap().backoff["agy"].streak, 3);
+
+        // 平台被关闭后不再处于退避状态
+        let mut s = state.settings();
+        s.agy_mode = "off".into();
+        replace_settings(&state,s);
+        state.run_provider_cycle().await;
+        let rt = state.runtime.lock().unwrap();
+        assert!(rt.backoff.is_empty());
+        assert_eq!(rt.providers["agy"].next_retry_at, None);
+        assert_eq!(rt.providers["agy"].state, "disabled");
+    }
+
+    #[tokio::test]
+    async fn forced_cycle_runs_once_and_clears_flag() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let mut s = Settings::default();
+        s.codex_enabled = false;
+        s.agy_mode = "off".into();
+        replace_settings(&state,s);
+        // 首轮后尚未到定时间隔
+        state.run_provider_cycle().await;
+        assert!(state.run_provider_cycle_if_due().await.is_none());
+
+        // 保存设置请求立即采集：只强制执行一轮，之后恢复按间隔调度
+        state.runtime.lock().unwrap().force_provider_cycle = true;
+        assert!(state.run_provider_cycle_if_due().await.is_some());
+        assert!(!state.runtime.lock().unwrap().force_provider_cycle, "强制标记消费后清零");
+        assert!(state.run_provider_cycle_if_due().await.is_none());
+
+        // 情报检查同理
+        let mut s = state.settings();
+        s.tokenusage_enabled = false; // 关闭情报源后检查不发起网络请求
+        replace_settings(&state,s);
+        state.run_intel_cycle_inner().await;
+        assert!(state.run_intel_cycle_if_due().await.is_none());
+        state.runtime.lock().unwrap().force_intel_cycle = true;
+        assert!(state.run_intel_cycle_if_due().await.is_some());
+        assert!(!state.runtime.lock().unwrap().force_intel_cycle);
+    }
+
+    #[test]
+    fn db_integrity_result_is_exposed_until_it_passes_again() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        assert_eq!(build_dashboard(&state).runtime.db_integrity_error, None);
+
+        let problem: Result<(), String> = Err("Page 6 page 6 cell 0: invalid page number 36".into());
+        assert!(state.set_db_integrity(problem.clone()), "新发现的问题需要提示");
+        assert!(!state.set_db_integrity(problem.clone()), "同一问题不重复提示");
+        assert_eq!(
+            build_dashboard(&state).runtime.db_integrity_error.as_deref(),
+            Some("Page 6 page 6 cell 0: invalid page number 36")
+        );
+
+        assert!(state.set_db_integrity(Ok(())), "恢复后需要撤下提示");
+        assert_eq!(build_dashboard(&state).runtime.db_integrity_error, None);
     }
 }

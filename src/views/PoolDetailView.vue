@@ -1,18 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import type { Dashboard, PoolView, WindowView } from '../types';
+import type { Dashboard, IntelReadPayload, PoolView, WindowView } from '../types';
 import ProgressBar from '../components/ProgressBar.vue';
 import Icon from '../components/Icon.vue';
-import {
-  fmtDateTime,
-  fmtShortDateTime,
-  fmtDuration,
-  fmtRelative,
-  fmtPct,
-  statusLabel,
-  statusHint,
-  platformLabel,
-} from '../format';
+import IntelAlert from '../components/IntelAlert.vue';
+import { fmtDateTime, fmtShortDateTime, fmtDuration, fmtRelative, fmtPct, statusLabel, statusHint } from '../format';
+import { barPlan, barReserve, barTone, deviationText, isShortWindow, pctNumber, ratioBasisText, ratioMainText, statusTone } from '../present';
 
 const props = defineProps<{
   pool: PoolView;
@@ -25,32 +18,8 @@ const emit = defineEmits<{
   (e: 'refresh'): void;
   (e: 'go', tab: string): void;
   (e: 'planner', target: { poolId: string; windowKind: string }): void;
+  (e: 'read', payload: IntelReadPayload): void;
 }>();
-
-function statusTone(s: string): 'ok' | 'info' | 'warn' | 'bad' {
-  return s === 'on_track' ? 'ok' : s === 'under' ? 'info' : s === 'fast' ? 'warn' : 'bad';
-}
-function isShortWindow(wv: WindowView): boolean {
-  return wv.window.window_minutes !== null && wv.window.window_minutes < 1440;
-}
-function pctNumber(wv: WindowView): string {
-  const v = wv.eval ? wv.eval.actual_remaining : wv.window.remaining_percent;
-  return String(Math.round(v));
-}
-function deviationText(wv: WindowView): string {
-  if (!wv.eval) return '';
-  const d = wv.eval.deviation;
-  return `${d >= 0 ? '比计划多' : '比计划少'} ${Math.abs(d).toFixed(1)} pp`;
-}
-function barPlan(wv: WindowView): number | null {
-  return wv.eval && !wv.eval.window_ended ? wv.eval.plan_remaining : null;
-}
-function barTone(wv: WindowView): 'ok' | 'warn' | 'bad' | 'muted' | 'info' {
-  return wv.eval && !wv.eval.window_ended ? statusTone(wv.eval.status) : 'muted';
-}
-function barReserve(wv: WindowView): number {
-  return wv.eval ? wv.eval.reserve_percent : wv.plan.reserve_percent;
-}
 
 function paceText(w: WindowView): string {
   const p = w.pace;
@@ -92,31 +61,16 @@ const phaseSummary = computed(() => {
   if (plan.mode !== 'front_loaded' || !plan.phases.length) return '';
   return plan.phases.map((p) => `${p.label} ${p.days} 天 ${p.share_percent.toFixed(0)}%`).join(' · ');
 });
-
-// 公告提醒优先展示周额度（较长周期）的重置时间，缺失时退回第一个窗口
-function alertWindow(pool: PoolView): WindowView | undefined {
-  return pool.windows.find((w) => w.window.kind === 'weekly') ?? pool.windows[0];
-}
+// 只有同时存在 5 小时与周窗口的额度池才有「5 小时 ↔ 周额度」换算可展示
+const hasBothWindows = computed(
+  () => props.pool.snapshot.windows.some((w) => w.kind === 'short') && props.pool.snapshot.windows.some((w) => w.kind === 'weekly')
+);
 </script>
 
 <template>
   <div class="column detail-column">
     <!-- 官方重置公告提醒 -->
-    <div v-if="pool.intel_alert" class="notice slim intel-alert">
-      <div class="body">
-        <div class="notice-title">检测到 {{ platformLabel(pool.snapshot.platform) }} 重置相关公告（{{ fmtShortDateTime(pool.intel_alert.posted_at) }} 发布）</div>
-        <div class="notice-text">{{ pool.intel_alert.title }}。{{ pool.intel_alert.summary }}</div>
-        <div class="notice-text">
-          正常重置时间：<b>{{ alertWindow(pool)?.window.resets_at ? fmtDateTime(alertWindow(pool)!.window.resets_at) : '未知' }}</b>
-          <template v-if="alertWindow(pool)?.eval?.temp_boost"> · <b>已启用临时加速消耗策略</b>（应急储备 {{ alertWindow(pool)!.eval!.reserve_percent }}% 仍保留）</template>
-          · 请核实公告是否覆盖当前账户，不要因此把额度耗尽。
-        </div>
-        <div class="notice-actions">
-          <button class="btn sm" @click="emit('go', 'intel')">查看情报</button>
-          <button class="btn sm" @click="emit('go', 'settings')">调整策略</button>
-        </div>
-      </div>
-    </div>
+    <IntelAlert :pool="pool" @go="(t) => emit('go', t)" @read="(p) => emit('read', p)" />
 
     <!-- 摘要 -->
     <div class="summary">
@@ -126,7 +80,7 @@ function alertWindow(pool: PoolView): WindowView | undefined {
           <span class="status muted">周期已结束 · 等待新数据</span>
         </template>
         <template v-else-if="wv.eval">
-          <span class="status" :class="statusTone(wv.eval.status)" :title="statusHint(wv.eval.status)">
+          <span class="status" :class="statusTone(wv.eval.status)" :title="statusHint(wv.eval.status, wv.eval)">
             <i class="dot" :class="statusTone(wv.eval.status)"></i>{{ statusLabel(wv.eval.status) }} · {{ deviationText(wv) }}
           </span>
           <span v-if="wv.window.resets_at"><b>{{ fmtDuration(wv.window.resets_at - now) }}</b> 后重置</span>
@@ -164,7 +118,7 @@ function alertWindow(pool: PoolView): WindowView | undefined {
           <span class="k">周期进度</span>
           <span class="v">
             {{ wv.eval ? fmtPct(wv.eval.progress * 100, 0) : '—' }}
-            <span v-if="wv.eval && isShortWindow(wv)">· 共 {{ Math.round((wv.window.window_minutes ?? 0) / 60) }} 小时窗口</span>
+            <span v-if="wv.eval && isShortWindow(wv.window.window_minutes)">· 共 {{ Math.round((wv.window.window_minutes ?? 0) / 60) }} 小时窗口</span>
             <span v-else-if="wv.eval">· 第 {{ wv.eval.day_index }} 天 / 共 {{ Math.ceil(wv.eval.total_days) }} 天</span>
           </span>
         </div>
@@ -177,10 +131,10 @@ function alertWindow(pool: PoolView): WindowView | undefined {
           </span>
         </div>
         <div class="def-row">
-          <span class="k">{{ isShortWindow(wv) ? '本窗口剩余建议可用' : '今日剩余建议可用' }}</span>
+          <span class="k">{{ isShortWindow(wv.window.window_minutes) ? '本窗口剩余建议可用' : '今日剩余建议可用' }}</span>
           <span class="v">
             {{ wv.eval ? fmtPct(wv.eval.today_budget, 1) : '—' }}
-            <span>· 占{{ isShortWindow(wv) ? '本窗口' : '本周期' }}额度 · 计划口径</span>
+            <span>· 占{{ isShortWindow(wv.window.window_minutes) ? '本窗口' : '本周期' }}额度 · 计划口径</span>
           </span>
         </div>
         <div class="def-row">
@@ -224,6 +178,21 @@ function alertWindow(pool: PoolView): WindowView | undefined {
           <span class="v">
             {{ windowStart ? fmtDateTime(windowStart) : '—' }}
             <span>→ {{ fmtDateTime(wv.window.resets_at) }}</span>
+          </span>
+        </div>
+        <div v-if="hasBothWindows" class="def-row">
+          <span class="k">5 小时 ↔ 周额度</span>
+          <span class="v">
+            <template v-if="pool.ratio_estimate">
+              {{ ratioMainText(pool.ratio_estimate) }}
+              <span>· {{ ratioBasisText(pool.ratio_estimate) }}</span>
+            </template>
+            <template v-else-if="pool.snapshot.is_real">
+              — <span>· 历史采样不足，继续采集后估算</span>
+            </template>
+            <template v-else>
+              — <span>· 仅真实采集数据参与估算</span>
+            </template>
           </span>
         </div>
       </div>
