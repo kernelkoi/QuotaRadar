@@ -20,6 +20,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
+    # TypeScript 7 与当前 vue-tsc 3.x 不兼容（缺少 ./lib/tsc 导出），等 vue-tsc 支持后再移除该忽略
+    ignore:
+      - dependency-name: "typescript"
+        update-types: ["version-update:semver-major"]
     groups:
       npm-minor-patch:
         patterns: ["*"]
@@ -32,6 +36,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 2
+    # 仅在 autostart.rs 用到一处注册表读取，0.101 会引入重复的 windows-* 依赖；等 Tauri 生态迁移后再移除该忽略
+    ignore:
+      - dependency-name: "windows-registry"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo-minor-patch:
         patterns: ["*"]
