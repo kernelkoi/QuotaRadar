@@ -19,7 +19,7 @@ tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
 # 开机自启（登录后驻留托盘继续采集）：只写当前用户的 HKCU Run 项；windows-registry 用于启动时核对已登记的启动命令
 auto-launch = "0.6"
-windows-registry = "0.6"
+windows-registry = "0.101"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
