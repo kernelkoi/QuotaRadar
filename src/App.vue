@@ -14,6 +14,7 @@ import IntelView from './views/IntelView.vue';
 import SettingsView from './views/SettingsView.vue';
 
 type Tab = 'overview' | 'planner' | 'intel' | 'settings';
+type SettingsSection = 'collect' | 'plans' | 'notify';
 interface DetailTarget {
   poolId: string;
   windowKind: string;
@@ -23,6 +24,8 @@ const tab = ref<Tab>('overview');
 const detail = ref<DetailTarget | null>(null);
 const plannerFocus = ref<{ poolId: string; windowKind: string } | null>(null);
 const sideCollapsed = ref(false);
+const settingsSection = ref<SettingsSection>('collect');
+const settingsOpen = ref(false);
 const dashboard = ref<Dashboard | null>(null);
 const now = ref(Math.floor(Date.now() / 1000));
 const refreshing = ref(false);
@@ -80,6 +83,24 @@ function go(t: string) {
   tab.value = t as Tab;
   detail.value = null;
   if (t !== 'planner') plannerFocus.value = null;
+  settingsOpen.value = t === 'settings';
+}
+
+// 点击侧边栏「设置」：在设置页内切换折叠；从其他页面进入时展开分组；侧边栏收起时先展开侧边栏
+function onSettingsClick() {
+  if (sideCollapsed.value) {
+    sideCollapsed.value = false;
+    go('settings');
+  } else if (tab.value === 'settings' && !detail.value) {
+    settingsOpen.value = !settingsOpen.value;
+  } else {
+    go('settings');
+  }
+}
+
+function selectSettingsSection(s: SettingsSection) {
+  settingsSection.value = s;
+  if (tab.value !== 'settings' || detail.value) go('settings');
 }
 
 function openDetail(target: DetailTarget) {
@@ -296,10 +317,46 @@ function onIntelRead(payload: IntelReadPayload) {
           <span class="nav-label">重置情报</span>
           <span v-if="unread > 0" class="nav-count">{{ unread > 99 ? '99+' : unread }}</span>
         </button>
-        <button class="nav-item" :class="{ active: tab === 'settings' }" title="设置" aria-label="设置" @click="go('settings')">
-          <Icon name="settings" :size="18" />
-          <span class="nav-label">设置</span>
-        </button>
+        <div class="nav-group">
+          <button
+            class="nav-item"
+            :class="{ active: tab === 'settings' && !detail, open: settingsOpen }"
+            title="设置"
+            aria-label="设置"
+            :aria-expanded="settingsOpen && !sideCollapsed"
+            @click="onSettingsClick"
+          >
+            <Icon name="settings" :size="18" />
+            <span class="nav-label">设置</span>
+            <Icon class="nav-chevron" name="chevron-down" :size="14" :stroke="2" />
+          </button>
+          <div v-if="settingsOpen && !sideCollapsed" class="nav-sub" role="group" aria-label="设置分组">
+            <button
+              class="nav-sub-item"
+              :class="{ active: tab === 'settings' && !detail && settingsSection === 'collect' }"
+              :aria-current="tab === 'settings' && !detail && settingsSection === 'collect' ? 'page' : undefined"
+              @click="selectSettingsSection('collect')"
+            >
+              数据采集
+            </button>
+            <button
+              class="nav-sub-item"
+              :class="{ active: tab === 'settings' && !detail && settingsSection === 'plans' }"
+              :aria-current="tab === 'settings' && !detail && settingsSection === 'plans' ? 'page' : undefined"
+              @click="selectSettingsSection('plans')"
+            >
+              额度策略
+            </button>
+            <button
+              class="nav-sub-item"
+              :class="{ active: tab === 'settings' && !detail && settingsSection === 'notify' }"
+              :aria-current="tab === 'settings' && !detail && settingsSection === 'notify' ? 'page' : undefined"
+              @click="selectSettingsSection('notify')"
+            >
+              通知
+            </button>
+          </div>
+        </div>
       </nav>
 
       <div class="side-foot">
@@ -393,7 +450,7 @@ function onIntelRead(payload: IntelReadPayload) {
           <OverviewView v-else-if="tab === 'overview'" :dashboard="dashboard" :now="now" @refresh="refresh" @go="go" @detail="openDetail" @read="onIntelRead" />
           <PlannerView v-else-if="tab === 'planner'" :dashboard="dashboard" :now="now" :focus="plannerFocus" />
           <IntelView v-else-if="tab === 'intel'" :dashboard="dashboard" :now="now" @refresh="refresh" @read="onIntelRead" />
-          <SettingsView v-else-if="tab === 'settings'" :dashboard="dashboard" :now="now" @refresh="refresh" />
+          <SettingsView v-else-if="tab === 'settings'" v-model:section="settingsSection" :dashboard="dashboard" :now="now" @refresh="refresh" />
         </template>
       </div>
     </main>

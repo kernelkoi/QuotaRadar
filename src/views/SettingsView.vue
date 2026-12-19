@@ -6,14 +6,17 @@ import { toLocalInput, fromLocalInput, clamp, fmtShortDateTime } from '../format
 import { sourceShortOf, sourceToneOf } from '../present';
 import type { Tone } from '../present';
 
-const props = defineProps<{ dashboard: Dashboard; now: number }>();
-const emit = defineEmits<{ (e: 'refresh'): void }>();
+type SettingsSection = 'collect' | 'plans' | 'notify';
+const props = defineProps<{ dashboard: Dashboard; now: number; section: SettingsSection }>();
+const emit = defineEmits<{ (e: 'refresh'): void; (e: 'update:section', section: SettingsSection): void }>();
 
-const section = ref<'collect' | 'plans' | 'notify'>('collect');
-watch(section, () => {
-  const el = document.querySelector('.content');
-  if (el) el.scrollTop = 0;
-});
+watch(
+  () => props.section,
+  () => {
+    const el = document.querySelector('.content');
+    if (el) el.scrollTop = 0;
+  }
+);
 
 function defaultPlan(): PlanConfig {
   return {
@@ -248,12 +251,11 @@ function providerDot(s: string) {
 
 <template>
   <div class="settings-view">
-    <div class="settings-layout">
-      <nav class="settings-nav" aria-label="设置分组">
-        <button class="settings-nav-item" :class="{ active: section === 'collect' }" :aria-current="section === 'collect' ? 'page' : undefined" @click="section = 'collect'">数据采集</button>
-        <button class="settings-nav-item" :class="{ active: section === 'plans' }" :aria-current="section === 'plans' ? 'page' : undefined" @click="section = 'plans'">额度策略</button>
-        <button class="settings-nav-item" :class="{ active: section === 'notify' }" :aria-current="section === 'notify' ? 'page' : undefined" @click="section = 'notify'">通知</button>
-      </nav>
+    <nav class="settings-section-tabs" aria-label="设置分组">
+      <button class="settings-section-tab" :class="{ active: section === 'collect' }" :aria-current="section === 'collect' ? 'page' : undefined" @click="emit('update:section', 'collect')">数据采集</button>
+      <button class="settings-section-tab" :class="{ active: section === 'plans' }" :aria-current="section === 'plans' ? 'page' : undefined" @click="emit('update:section', 'plans')">额度策略</button>
+      <button class="settings-section-tab" :class="{ active: section === 'notify' }" :aria-current="section === 'notify' ? 'page' : undefined" @click="emit('update:section', 'notify')">通知</button>
+    </nav>
 
       <div class="settings-body">
         <p class="note-text auto-save-hint">更改会立即生效并自动保存</p>
@@ -488,7 +490,6 @@ function providerDot(s: string) {
           </section>
         </template>
       </div>
-    </div>
 
     <div v-if="toast" class="toast">{{ toast }}</div>
   </div>
