@@ -247,11 +247,26 @@ impl AppState {
                     for ev in analysis.events {
                         self.record_event(&ev);
                         if ev.notify {
-                            notices.push(Notice {
-                                title: format!("QuotaRadar · {}", ev.title),
-                                body: format!("{} · {}", ev.platform, ev.detail),
-                                kind: "anomaly".into(),
-                            });
+                            let win_label = ev
+                                .window_kind
+                                .as_ref()
+                                .and_then(|k| snap.windows.iter().find(|w| &w.kind == k))
+                                .map(|w| w.label.clone());
+                            let (title, body, kind) = if ev.kind == "normal_reset" {
+                                let label = win_label.unwrap_or_else(|| "额度".into());
+                                (
+                                    format!("QuotaRadar · {} · {}已重置", snap.pool_label, label),
+                                    ev.detail.clone(),
+                                    "reset",
+                                )
+                            } else {
+                                let body = match win_label {
+                                    Some(l) => format!("{l}：{}", ev.detail),
+                                    None => ev.detail.clone(),
+                                };
+                                (format!("QuotaRadar · {} · {}", snap.pool_label, ev.title), body, "anomaly")
+                            };
+                            notices.push(Notice { title, body, kind: kind.into() });
                         }
                     }
                     if analysis.needs_recheck {
@@ -1340,6 +1355,8 @@ mod tests {
         let s = state.settings();
         assert_eq!(s.refresh_provider_minutes, 30);
         assert!(!s.notifications.enabled);
+        // 旧设置缺少 reset 字段时按新默认值开启周期重置提醒
+        assert!(s.notifications.reset);
         assert!(!s.codex_enabled);
         assert_eq!(s.agy_manual, AgyManual::default());
         // 自定义策略保留，缺失的阶段补默认值

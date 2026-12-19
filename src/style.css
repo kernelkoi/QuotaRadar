@@ -2335,31 +2335,8 @@ code {
   margin-top: 10px;
 }
 
-.save-bar {
-  position: sticky;
-  bottom: 0;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: auto;
-  padding: 12px 0;
-  background: var(--bg);
-  border-top: 1px solid var(--border);
-}
-.save-state {
-  margin-left: 4px;
-  font-size: 12px;
-  color: var(--text3);
-}
-.savebar-enter-active,
-.savebar-leave-active {
-  transition: opacity 0.16s ease, transform 0.16s ease;
-}
-.savebar-enter-from,
-.savebar-leave-to {
-  opacity: 0;
-  transform: translateY(6px);
+.auto-save-hint {
+  margin: 0 0 14px;
 }
 
 .toast {

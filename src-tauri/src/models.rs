@@ -78,12 +78,22 @@ pub struct PlanConfig {
     pub temp_boost: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
     pub enabled: bool,
+    /// 发现新的重置情报（tokenusage.dev 新条目）时提醒
     pub intel_new: bool,
+    /// 疑似提前重置 / 额度恢复等异常（二次采样确认后）时提醒
     pub anomaly: bool,
+    /// 额度池进入新的重置周期（含 5 小时短周期与周额度）时提醒
+    pub reset: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self { enabled: true, intel_new: true, anomaly: true, reset: true }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -134,11 +144,7 @@ impl Default for Settings {
         Self {
             refresh_provider_minutes: 5,
             refresh_intel_minutes: 5,
-            notifications: NotificationSettings {
-                enabled: true,
-                intel_new: true,
-                anomaly: true,
-            },
+            notifications: NotificationSettings::default(),
             theme: "light".into(),
             codex_enabled: true,
             agy_mode: "cli".into(),

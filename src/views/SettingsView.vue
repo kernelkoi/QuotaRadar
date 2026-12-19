@@ -34,23 +34,28 @@ function clone<T>(v: T): T {
 }
 
 const local = reactive<Settings>(clone(props.dashboard.settings));
-const saving = ref(false);
 const toast = ref('');
 let toastTimer: number | undefined;
-// 最近一次与后端同步（或自动预置）后的表单快照；当前表单与之不同即为「有未保存的修改」。
-// 用快照比较而不是深度监听 local：自动补默认策略这类程序性写入只要同步刷新快照就不会被误判为用户修改。
-// 初值取表单创建时的内容：表单由已加载的设置克隆而来，一开始必然是干净的。
-let baseline = JSON.stringify(local);
-const dirty = computed(() => JSON.stringify(local) !== baseline);
+// 自动保存：改动后短暂防抖即写入后端并立即生效，不再需要手动保存 / 放弃按钮。
+// baseline 是最近一次与后端同步（或保存成功）后的规范化快照，用于避免程序性补默认策略触发保存，
+// 以及外部设置更新覆盖用户正在编辑的内容。
+let baseline = '';
+let saveTimer: number | undefined;
+let saving = false;
+const AUTOSAVE_DELAY_MS = 350;
+
+function snapshot(): string {
+  return JSON.stringify(sanitizeForSave());
+}
+function isDirty(): boolean {
+  return snapshot() !== baseline;
+}
 
 function showToast(msg: string) {
   toast.value = msg;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => (toast.value = ''), 2400);
 }
-onUnmounted(() => {
-  if (toastTimer) window.clearTimeout(toastTimer);
-});
 
 interface EditingPlan {
   id: string;
@@ -92,18 +97,18 @@ function ensurePlans(ids: string[]) {
   }
 }
 
-/** 用后端返回的设置重置表单（首次加载、保存成功、放弃修改） */
+/** 用后端返回的设置重置表单（首次加载、外部更新、保存失败后对齐） */
 function syncFrom(s: Settings) {
   Object.assign(local, clone(s));
   ensurePlans(editingIds());
-  baseline = JSON.stringify(local);
+  baseline = snapshot();
 }
 
-// 首次与外部（如托盘刷新）更新时同步；有未保存修改时不覆盖
+// 首次与外部更新时同步；有尚未落库的本地修改时不覆盖
 watch(
   () => props.dashboard.settings,
   (s) => {
-    if (!dirty.value) syncFrom(s);
+    if (!isDirty()) syncFrom(s);
   },
   { immediate: true, deep: true }
 );
@@ -114,9 +119,9 @@ watch(
   editingIds,
   (ids) => {
     if (!ids.some((id) => !local.plans[id])) return;
-    const wasDirty = dirty.value;
+    const wasDirty = isDirty();
     ensurePlans(ids);
-    if (!wasDirty) baseline = JSON.stringify(local);
+    if (!wasDirty) baseline = snapshot();
   },
   { immediate: true }
 );
@@ -164,26 +169,55 @@ function sanitizeForSave(): Settings {
   return s;
 }
 
+function scheduleSave(delay = AUTOSAVE_DELAY_MS) {
+  if (saveTimer) window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    saveTimer = undefined;
+    void save();
+  }, delay);
+}
+
+// 用户改动 local 后自动保存；程序性同步（syncFrom / 补默认策略）会同时刷新 baseline，不会触发保存
+watch(
+  local,
+  () => {
+    if (!isDirty()) return;
+    scheduleSave();
+  },
+  { deep: true }
+);
+
 async function save() {
-  saving.value = true;
+  if (saving) return; // 保存期间的新改动由本次完成后的检查补存
+  const snap = snapshot();
+  if (snap === baseline) return;
+  saving = true;
   try {
-    const saved = await api.saveSettings(sanitizeForSave());
-    syncFrom(saved);
-    showToast('设置已保存并立即生效');
+    await api.saveSettings(sanitizeForSave());
+    baseline = snap;
   } catch (e) {
     showToast('保存失败：' + String(e));
+    // 与后端实际状态对齐（例如开机自启登记失败时开关回退）
+    try {
+      syncFrom(await api.settings());
+    } catch {
+      /* 二次读取失败时保留当前表单，等待下次改动重试 */
+    }
   } finally {
-    saving.value = false;
+    saving = false;
+    if (isDirty()) scheduleSave(0);
   }
 }
 
-function resetLocal() {
-  // 只取回设置，不必为此拉取整份 dashboard
-  api.settings().then((s) => {
-    syncFrom(s);
-    showToast('已恢复为已保存的设置');
-  }).catch((e) => showToast('恢复失败：' + String(e)));
-}
+onUnmounted(() => {
+  if (toastTimer) window.clearTimeout(toastTimer);
+  if (saveTimer) {
+    window.clearTimeout(saveTimer);
+    saveTimer = undefined;
+  }
+  // 离开设置页时把尚未落库的改动立即写入
+  if (isDirty()) void save();
+});
 
 // 主题由右上角按钮即时切换（set_theme 独立保存）。后端保存整份设置时会保留已存储的主题，
 // 表单里的 theme 只是原样带回去的副本，不需要跟随同步。
@@ -222,6 +256,7 @@ function providerDot(s: string) {
       </nav>
 
       <div class="settings-body">
+        <p class="note-text auto-save-hint">更改会立即生效并自动保存</p>
         <template v-if="section === 'collect'">
           <!-- 数据采集 -->
           <section class="settings-section first">
@@ -329,7 +364,7 @@ function providerDot(s: string) {
                   <button class="btn sm field-btn" @click="fillAgyNow('weekly')">设为现在 + 1 周期</button>
                 </div>
               </div>
-              <div class="note-text">保存后立即按手动数据计算计划；若重置时间已过，卡片会标记“手动数据已过期”而不是当作额度耗尽。</div>
+              <div class="note-text">更改后立即按手动数据计算计划；若重置时间已过，卡片会标记“手动数据已过期”而不是当作额度耗尽。</div>
             </template>
             <div v-else-if="local.agy_mode === 'mock'" class="note-text note-gap">
               模拟数据随真实时间推进（短周期 5 小时 / 周额度 7 天），卡片与规划页均会显示“模拟数据”标记。
@@ -401,7 +436,7 @@ function providerDot(s: string) {
                   </label>
                 </div>
                 <div class="phase-sum" :class="{ warn: Math.abs(shareSum(planOf(p.id)) - 100) > 0.01 }">
-                  占比合计 {{ shareSum(planOf(p.id)).toFixed(1) }}%，共 {{ daySum(planOf(p.id)).toFixed(1) }} 天<template v-if="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01">（保存时自动归一化到 100%）</template>
+                  占比合计 {{ shareSum(planOf(p.id)).toFixed(1) }}%，共 {{ daySum(planOf(p.id)).toFixed(1) }} 天<template v-if="Math.abs(shareSum(planOf(p.id)) - 100) > 0.01">（自动归一化到 100%）</template>
                 </div>
               </template>
               <div v-else class="note-text">均匀消耗：按周期进度线性消耗，不受前中后期比例影响（占比合计 {{ shareSum(planOf(p.id)).toFixed(0) }}% 仅保留不生效）。</div>
@@ -439,6 +474,13 @@ function providerDot(s: string) {
               <button class="switch" :class="{ on: local.notifications.intel_new }" role="switch" :aria-checked="local.notifications.intel_new" aria-label="发现新重置情报时提醒" @click="local.notifications.intel_new = !local.notifications.intel_new" :disabled="!local.notifications.enabled"></button>
             </div>
             <div class="setting-row">
+              <div>
+                <div class="row-label">额度重置时提醒（5 小时 / 周期额度）</div>
+                <div class="row-desc">本机采样确认某个额度池进入新的重置周期时通知，包含 Codex 5 小时窗口、周额度与 Antigravity 各模型组。</div>
+              </div>
+              <button class="switch" :class="{ on: local.notifications.reset }" role="switch" :aria-checked="local.notifications.reset" aria-label="额度重置时提醒" @click="local.notifications.reset = !local.notifications.reset" :disabled="!local.notifications.enabled"></button>
+            </div>
+            <div class="setting-row">
               <div><div class="row-label">疑似提前重置 / 额度恢复等异常时提醒（二次采样确认后）</div></div>
               <button class="switch" :class="{ on: local.notifications.anomaly }" role="switch" :aria-checked="local.notifications.anomaly" aria-label="疑似提前重置或额度恢复等异常时提醒" @click="local.notifications.anomaly = !local.notifications.anomaly" :disabled="!local.notifications.enabled"></button>
             </div>
@@ -447,14 +489,6 @@ function providerDot(s: string) {
         </template>
       </div>
     </div>
-
-    <Transition name="savebar">
-      <div v-if="dirty || saving" class="save-bar">
-        <button class="btn primary" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存设置' }}</button>
-        <button class="btn" :disabled="saving" @click="resetLocal">放弃修改</button>
-        <span class="save-state">{{ saving ? '正在保存…' : '有未保存的修改' }}</span>
-      </div>
-    </Transition>
 
     <div v-if="toast" class="toast">{{ toast }}</div>
   </div>

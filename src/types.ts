@@ -190,6 +190,8 @@ export interface NotificationSettings {
   enabled: boolean;
   intel_new: boolean;
   anomaly: boolean;
+  /** 额度池进入新的重置周期（含 5 小时短周期与周额度）时提醒 */
+  reset: boolean;
 }
 
 export interface AgyManual {

@@ -36,8 +36,9 @@ impl AnomalyKind {
     pub fn needs_confirmation(&self) -> bool {
         matches!(self, AnomalyKind::EarlyReset | AnomalyKind::PartialRecovery | AnomalyKind::ResetTimeChanged)
     }
+    /// 正常周期重置（含 5 小时短周期重置）也需要提醒用户；是否真正弹出由通知设置里的 reset 开关决定。
     pub fn notify(&self) -> bool {
-        !matches!(self, AnomalyKind::NormalReset)
+        true
     }
 }
 
@@ -309,7 +310,7 @@ mod tests {
         let a = classify(&prev, &new, NOW).unwrap();
         assert_eq!(a.kind, AnomalyKind::NormalReset);
         assert!(!a.kind.needs_confirmation());
-        assert!(!a.kind.notify());
+        assert!(a.kind.notify());
     }
 
     #[test]
@@ -451,7 +452,7 @@ mod tests {
         let a = analyze_snapshot(&store, &snap(NOW, 100.0, reset + 10080 * 60, Some("…a")), Some("…a"), NOW);
         assert_eq!(a.events.len(), 1);
         assert_eq!(a.events[0].kind, "normal_reset");
-        assert!(!a.events[0].notify);
+        assert!(a.events[0].notify);
         assert!(!a.needs_recheck);
     }
 

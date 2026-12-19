@@ -8,14 +8,18 @@ pub fn notify(app: &AppHandle, title: &str, body: &str) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-/// 统一派发异常通知：调度、手动刷新、托盘与保存设置触发的采集都走这里，遵守通知开关。
+/// 统一派发额度事件通知：调度、手动刷新、托盘与保存设置触发的采集都走这里，遵守通知开关。
+/// 周期重置（含 5 小时额度重置）走 reset 开关，其余异常走 anomaly 开关。
 pub fn dispatch_anomaly_notices(app: &AppHandle, state: &AppState, notices: &[Notice]) {
     let prefs = state.settings().notifications;
-    if !prefs.enabled || !prefs.anomaly {
+    if !prefs.enabled {
         return;
     }
     for n in notices {
-        notify(app, &n.title, &n.body);
+        let allowed = if n.kind == "reset" { prefs.reset } else { prefs.anomaly };
+        if allowed {
+            notify(app, &n.title, &n.body);
+        }
     }
 }
 
