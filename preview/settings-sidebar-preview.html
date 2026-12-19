@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>QuotaRadar 设置 · 侧边栏折叠分组预览</title>
+<link rel="stylesheet" href="../src/style.css">
+<style>
+  /* 预览专用：侧边栏「设置」折叠分组样式（实施时并入 src/style.css） */
+  .nav-item .nav-chevron {
+    flex: 0 0 auto;
+    color: var(--text3);
+    transition: transform 0.16s ease;
+  }
+  .nav-item.open .nav-chevron {
+    transform: rotate(180deg);
+  }
+  .nav-sub {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin: 1px 0 4px 20px;
+    padding-left: 11px;
+    border-left: 1px solid var(--border);
+  }
+  .nav-sub-item {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 13px;
+    color: var(--text2);
+    text-align: left;
+    white-space: nowrap;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .nav-sub-item:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+  .nav-sub-item.active {
+    background: var(--selected);
+    color: var(--text);
+    font-weight: 500;
+  }
+  .app.side-collapsed .nav-sub {
+    display: none;
+  }
+
+  /* 预览专用：说明条 */
+  .preview-note {
+    max-width: 980px;
+    margin: 0 auto 16px;
+    padding: 10px 14px;
+    border: 1px dashed var(--border-strong);
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.7;
+    color: var(--text3);
+  }
+  .preview-note b {
+    color: var(--text2);
+  }
+
+  /* 预览占位：设置正文 */
+  .settings-body {
+    max-width: 720px;
+  }
+  .preview-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    background: var(--surface);
+    font-size: 13px;
+    color: var(--text2);
+  }
+  .preview-card + .preview-card {
+    margin-top: 12px;
+  }
+  .preview-card .k {
+    font-weight: 500;
+    color: var(--text);
+  }
+  .preview-card .d {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--text3);
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar">
+    <div class="brand-row">
+      <svg class="brand-mark" width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+        <rect width="1024" height="1024" rx="201" fill="#D97757" />
+        <path d="M788.98 319.16 A337.50 337.50 0 1 1 704.84 235.02 L633.24 306.61 A238.50 238.50 0 1 0 717.39 390.76 Z" fill="#FCFCFB" />
+        <path d="M512 512 781.94 242.06" fill="none" stroke="#FCFCFB" stroke-width="38.5" stroke-linecap="round" />
+        <circle cx="512" cy="512" r="60" fill="#FCFCFB" />
+        <path d="M629.38 629.38 773.63 773.63" fill="none" stroke="#FCFCFB" stroke-width="84" stroke-linecap="round" />
+      </svg>
+      <span class="brand-name">QuotaRadar</span>
+      <button class="icon-btn brand-toggle" id="toggleSide" title="收起侧边栏" aria-label="收起侧边栏">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M9 4.5v15" /></svg>
+      </button>
+    </div>
+
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-item" data-tab="overview" title="总览">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" /></svg>
+        <span class="nav-label">总览</span>
+      </button>
+      <button class="nav-item" data-tab="planner" title="额度规划">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5" /><path d="M4 19h16" /><path d="M7 14.5 10.5 10l3.2 2.6L18 6.5" /></svg>
+        <span class="nav-label">额度规划</span>
+      </button>
+      <button class="nav-item" data-tab="intel" title="重置情报">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4" /><path d="M12 12 17 7" /></svg>
+        <span class="nav-label">重置情报</span>
+      </button>
+
+      <div class="nav-group">
+        <button class="nav-item open active" id="settingsParent" title="设置" aria-expanded="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z" /></svg>
+          <span class="nav-label">设置</span>
+          <svg class="nav-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6" /></svg>
+        </button>
+        <div class="nav-sub" id="settingsSub" role="group" aria-label="设置分组">
+          <button class="nav-sub-item active" data-section="collect">数据采集</button>
+          <button class="nav-sub-item" data-section="plans">额度策略</button>
+          <button class="nav-sub-item" data-section="notify">通知</button>
+        </div>
+      </div>
+    </nav>
+
+    <div class="side-foot">
+      <div class="foot-line" title="Codex 正常 · Antigravity 正常 · 情报源正常">
+        <span class="dot ok"></span>
+        <span class="side-foot-text">数据正常 · 14:32</span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="titlebar">
+      <button class="caption-btn" aria-label="最小化"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1 6h10" /></svg></button>
+      <button class="caption-btn" aria-label="最大化"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><rect x="1.5" y="1.5" width="9" height="9" rx="1" /></svg></button>
+      <button class="caption-btn close" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" /></svg></button>
+    </div>
+
+    <header class="page-head wide-head">
+      <div class="page-head-main">
+        <h1>设置</h1>
+      </div>
+      <div class="head-actions">
+        <button class="icon-btn" title="当前主题：浅色（点击切换）" aria-label="切换主题">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.6" /><path d="M12 3v1.8M12 19.2V21M3 12h1.8M19.2 12H21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M18.4 5.6l-1.3 1.3M6.9 17.1l-1.3 1.3" /></svg>
+        </button>
+        <button class="icon-btn" title="立即刷新" aria-label="立即刷新">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.6-4.3L4 8" /><path d="M4 4v4h4" /><path d="M4 13a8 8 0 0 0 14.6 4.3L20 16" /><path d="M20 20v-4h-4" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <div class="settings-view">
+        <div class="preview-note">
+          <b>预览方案：</b>设置分组从页面内部左侧导航移到侧边栏「设置」下方，点击「设置」展开 / 收起折叠块；选中子项后进入对应分组，设置正文不再有第二列导航。收起侧边栏时点击设置图标会自动展开侧边栏并打开分组。
+        </div>
+        <div class="settings-body">
+          <p class="note-text auto-save-hint">更改会立即生效并自动保存</p>
+
+          <div id="section-collect">
+            <section class="settings-section first">
+              <div class="section-head">
+                <span class="section-title">数据采集</span>
+                <button class="btn sm">立即刷新</button>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-label">启用 OpenAI GPT / Codex 真实采集</div>
+                  <div class="row-desc">通过官方 <code>codex app-server</code> 的只读接口 <code>account/rateLimits/read</code> 读取；不读取凭证、不发推理请求、不兑换重置卡。</div>
+                </div>
+                <button class="switch on" role="switch" aria-checked="true" aria-label="启用 OpenAI GPT / Codex 真实采集"></button>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-label">额度采集间隔</div>
+                  <div class="row-desc">日常监控默认 5 分钟；检测到异常恢复时会 15 秒后二次采样确认。</div>
+                </div>
+                <div class="inline-control">
+                  <input class="input num" type="number" value="5" aria-label="额度采集间隔（分钟）" />
+                  <span class="unit">分钟</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-label">开机自动启动</div>
+                  <div class="row-desc">登录 Windows 后在后台启动 QuotaRadar 并驻留系统托盘（不弹出窗口）。</div>
+                </div>
+                <button class="switch" role="switch" aria-checked="false" aria-label="开机自动启动"></button>
+              </div>
+            </section>
+          </div>
+
+          <div id="section-plans" hidden>
+            <section class="settings-section first">
+              <div class="section-head">
+                <span class="section-title">额度策略</span>
+              </div>
+              <div class="preview-card">
+                <div class="k">Codex · 周额度</div>
+                <div class="d">前置分配：前期 2 天 45% / 中期 3 天 38% / 后期 2 天 17%，应急储备 5%。</div>
+              </div>
+              <div class="preview-card">
+                <div class="k">Antigravity · 周额度</div>
+                <div class="d">均匀消耗，应急储备 5%。</div>
+              </div>
+            </section>
+          </div>
+
+          <div id="section-notify" hidden>
+            <section class="settings-section first">
+              <div class="section-head">
+                <span class="section-title">系统通知</span>
+              </div>
+              <div class="setting-row">
+                <div><div class="row-label">启用 Windows 系统通知</div></div>
+                <button class="switch on" role="switch" aria-checked="true" aria-label="启用 Windows 系统通知"></button>
+              </div>
+              <div class="setting-row">
+                <div><div class="row-label">发现新重置情报时提醒</div></div>
+                <button class="switch on" role="switch" aria-checked="true" aria-label="发现新重置情报时提醒"></button>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="row-label">额度重置时提醒（5 小时 / 周期额度）</div>
+                  <div class="row-desc">本机采样确认某个额度池进入新的重置周期时通知。</div>
+                </div>
+                <button class="switch on" role="switch" aria-checked="true" aria-label="额度重置时提醒"></button>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+  const app = document.getElementById('app');
+  const parent = document.getElementById('settingsParent');
+  const sub = document.getElementById('settingsSub');
+  const subItems = [...document.querySelectorAll('.nav-sub-item'));
+  let open = true;
+
+  function setOpen(v) {
+    open = v;
+    parent.classList.toggle('open', open);
+    parent.setAttribute('aria-expanded', String(open));
+    sub.hidden = !open;
+  }
+
+  parent.addEventListener('click', () => {
+    if (app.classList.contains('side-collapsed')) {
+      app.classList.remove('side-collapsed');
+      setOpen(true);
+      return;
+    }
+    setOpen(!open);
+  });
+
+  subItems.forEach((item) => {
+    item.addEventListener('click', () => {
+      subItems.forEach((x) => x.classList.toggle('active', x === item));
+      const id = 'section-' + item.dataset.section;
+      ['collect', 'plans', 'notify'].forEach((s) => {
+        document.getElementById('section-' + s).hidden = id !== 'section-' + s;
+      });
+      document.querySelector('.content').scrollTop = 0;
+    });
+  });
+
+  document.querySelectorAll('.nav-item[data-tab]').forEach((item) => {
+    item.addEventListener('click', () => {
+      document.querySelectorAll('.nav-item').forEach((x) => x.classList.remove('active'));
+      item.classList.add('active');
+      parent.classList.remove('active');
+    });
+  });
+
+  document.getElementById('toggleSide').addEventListener('click', () => {
+    app.classList.toggle('side-collapsed');
+  });
+</script>
+</body>
+</html>

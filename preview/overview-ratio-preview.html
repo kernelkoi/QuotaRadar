@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>QuotaRadar 总览 · 5 小时卡片换算预览</title>
+<link rel="stylesheet" href="../src/style.css">
+<style>
+  /* 预览专用：5 小时卡片大数字同一行右侧的换算说明（不新增行高） */
+  .w-num-row {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .w-num-row .w-num {
+    margin: 6px 0 14px;
+  }
+  .w-ratio {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: flex-end;
+    gap: 3px;
+    margin: 6px 0 14px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .w-ratio-label {
+    font-size: 12px;
+    line-height: 1.3;
+    color: var(--text3);
+  }
+  .w-ratio-val {
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.3;
+    color: var(--text2);
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand-row">
+      <svg class="brand-mark" width="24" height="24" viewBox="0 0 1024 1024" aria-hidden="true">
+        <rect width="1024" height="1024" rx="201" fill="#D97757" />
+        <path d="M788.98 319.16 A337.50 337.50 0 1 1 704.84 235.02 L633.24 306.61 A238.50 238.50 0 1 0 717.39 390.76 Z" fill="#FCFCFB" />
+        <path d="M512 512 781.94 242.06" fill="none" stroke="#FCFCFB" stroke-width="38.5" stroke-linecap="round" />
+        <circle cx="512" cy="512" r="60" fill="#FCFCFB" />
+        <path d="M629.38 629.38 773.63 773.63" fill="none" stroke="#FCFCFB" stroke-width="84" stroke-linecap="round" />
+      </svg>
+      <span class="brand-name">QuotaRadar</span>
+      <button class="icon-btn brand-toggle" title="收起侧边栏" aria-label="收起侧边栏">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" /><path d="M9 4.5v15" /></svg>
+      </button>
+    </div>
+
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-item active" title="总览">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" /></svg>
+        <span class="nav-label">总览</span>
+      </button>
+      <button class="nav-item" title="额度规划">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5" /><path d="M4 19h16" /><path d="M7 14.5 10.5 10l3.2 2.6L18 6.5" /></svg>
+        <span class="nav-label">额度规划</span>
+      </button>
+      <button class="nav-item" title="重置情报">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5" /><circle cx="12" cy="12" r="4" /><path d="M12 12 17 7" /></svg>
+        <span class="nav-label">重置情报</span>
+      </button>
+      <button class="nav-item" title="设置">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z" /></svg>
+        <span class="nav-label">设置</span>
+      </button>
+    </nav>
+
+    <div class="side-foot">
+      <div class="foot-line">
+        <span class="dot ok"></span>
+        <span class="side-foot-text">数据正常 · 01:03</span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="titlebar">
+      <button class="caption-btn" aria-label="最小化"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1 6h10" /></svg></button>
+      <button class="caption-btn" aria-label="最大化"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><rect x="1.5" y="1.5" width="9" height="9" rx="1" /></svg></button>
+      <button class="caption-btn close" aria-label="关闭"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" /></svg></button>
+    </div>
+
+    <header class="page-head">
+      <div class="page-head-main"><h1>总览</h1></div>
+      <div class="head-actions">
+        <button class="icon-btn" title="当前主题：浅色（点击切换）">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.6" /><path d="M12 3v1.8M12 19.2V21M3 12h1.8M19.2 12H21M5.6 5.6l1.3 1.3M17.1 17.1l1.3 1.3M18.4 5.6l-1.3 1.3M6.9 17.1l-1.3 1.3" /></svg>
+        </button>
+        <button class="icon-btn" title="立即刷新">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.6-4.3L4 8" /><path d="M4 4v4h4" /><path d="M4 13a8 8 0 0 0 14.6 4.3L20 16" /><path d="M20 20v-4h-4" /></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <div class="column overview-column">
+
+        <!-- Codex -->
+        <section class="pool">
+          <div class="pool-head">
+            <span class="pool-name">Codex</span>
+            <span class="pool-meta">plus · 真实采集</span>
+          </div>
+          <div class="windows">
+            <button class="window" type="button">
+              <span class="w-head">
+                <span class="w-label">周额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </span>
+              <span class="w-num">66<span class="w-unit">%</span></span>
+              <div class="progress" role="img">
+                <div class="fill" style="width: 66%"></div>
+                <div class="plan-marker" style="left: calc(51% - 1px)"></div>
+                <span class="plan-chip" style="left: 51%">理想 51%</span>
+              </div>
+              <span class="w-meta">
+                <span class="status info"><i class="dot info"></i>消耗偏慢</span>
+                <span class="fact">比计划多 14.8 pp</span>
+                <span class="vsep"></span>
+                <span class="fact">4 天 13 小时后重置</span>
+                <span class="fact reset-at">北京时间 12-24 14:30</span>
+              </span>
+            </button>
+
+            <button class="window" type="button">
+              <span class="w-head">
+                <span class="w-label">5 小时额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </span>
+              <span class="w-num-row">
+                <span class="w-num">100<span class="w-unit">%</span></span>
+                <span class="w-ratio" title="按本机 2 天历史采样估算 · 约 6.4 个/周 · 各 5 小时周期 15.3%–16.7%">
+                  <span class="w-ratio-label">1 个完整 5 小时额度</span>
+                  <span class="w-ratio-val">≈ 15.7% 周额度</span>
+                </span>
+              </span>
+              <div class="progress" role="img">
+                <div class="fill" style="width: 100%"></div>
+                <div class="plan-marker" style="left: calc(100% - 1px)"></div>
+                <span class="plan-chip" style="left: 92%">理想 100%</span>
+              </div>
+              <span class="w-meta">
+                <span class="status ok"><i class="dot ok"></i>符合计划</span>
+                <span class="fact">比计划多 0.1 pp</span>
+                <span class="vsep"></span>
+                <span class="fact">4 小时 59 分后重置</span>
+                <span class="fact reset-at">北京时间 12-20 06:02</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Antigravity · Gemini Models -->
+        <section class="pool">
+          <div class="pool-head">
+            <span class="pool-name">Antigravity · Gemini Models</span>
+            <span class="pool-meta">真实采集</span>
+          </div>
+          <div class="windows">
+            <button class="window" type="button">
+              <span class="w-head">
+                <span class="w-label">周额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </span>
+              <span class="w-num">57<span class="w-unit">%</span></span>
+              <div class="progress" role="img">
+                <div class="fill" style="width: 57%"></div>
+                <div class="plan-marker" style="left: calc(29% - 1px)"></div>
+                <span class="plan-chip" style="left: 29%">理想 29%</span>
+              </div>
+              <span class="w-meta">
+                <span class="status info"><i class="dot info"></i>消耗偏慢</span>
+                <span class="fact">比计划多 27.7 pp</span>
+                <span class="vsep"></span>
+                <span class="fact">2 天 20 小时后重置</span>
+                <span class="fact reset-at">北京时间 12-22 21:25</span>
+              </span>
+            </button>
+
+            <button class="window" type="button">
+              <span class="w-head">
+                <span class="w-label">5 小时额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </span>
+              <span class="w-num-row">
+                <span class="w-num">50<span class="w-unit">%</span></span>
+                <span class="w-ratio" title="按本机 2 天历史采样估算 · 约 3.3 个/周 · 各 5 小时周期 21.7%–38.7%">
+                  <span class="w-ratio-label">1 个完整 5 小时额度</span>
+                  <span class="w-ratio-val">≈ 30.5% 周额度</span>
+                </span>
+              </span>
+              <div class="progress" role="img">
+                <div class="fill" style="width: 50%"></div>
+                <div class="plan-marker" style="left: calc(14% - 1px)"></div>
+                <span class="plan-chip" style="left: 14%">理想 14%</span>
+              </div>
+              <span class="w-meta">
+                <span class="status info"><i class="dot info"></i>消耗偏慢</span>
+                <span class="fact">比计划多 35.5 pp</span>
+                <span class="vsep"></span>
+                <span class="fact">53 分 18 秒后重置</span>
+                <span class="fact reset-at">北京时间 12-20 02:00</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Antigravity · Claude and GPT models（样本不足：不显示换算） -->
+        <section class="pool">
+          <div class="pool-head">
+            <span class="pool-name">Antigravity · Claude and GPT models</span>
+            <span class="pool-meta">真实采集</span>
+          </div>
+          <div class="windows">
+            <button class="window" type="button">
+              <span class="w-head">
+                <span class="w-label">周额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </span>
+              <span class="w-num">50<span class="w-unit">%</span></span>
+              <div class="progress" role="img">
+                <div class="fill" style="width: 50%"></div>
+                <div class="plan-marker" style="left: calc(50% - 1px)"></div>
+                <span class="plan-chip" style="left: 50%">理想 50%</span>
+              </div>
+              <span class="w-meta">
+                <span class="status ok"><i class="dot ok"></i>符合计划</span>
+                <span class="fact">比计划多 0.2 pp</span>
+                <span class="vsep"></span>
+                <span class="fact">4 天 22 小时后重置</span>
+                <span class="fact reset-at">北京时间 12-24 23:24</span>
+              </span>
+            </button>
+
+            <button class="window" type="button">
+              <span class="w-head">
+                <span class="w-label">5 小时额度</span>
+                <svg class="w-arrow" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></svg>
+              </span>
+              <span class="w-num-row">
+                <span class="w-num">100<span class="w-unit">%</span></span>
+              </span>
+              <div class="progress" role="img">
+                <div class="fill" style="width: 100%"></div>
+                <div class="plan-marker" style="left: calc(100% - 1px)"></div>
+                <span class="plan-chip" style="left: 92%">理想 100%</span>
+              </div>
+              <span class="w-meta">
+                <span class="status ok"><i class="dot ok"></i>符合计划</span>
+                <span class="fact">比计划多 0.1 pp</span>
+                <span class="vsep"></span>
+                <span class="fact">4 小时 59 分后重置</span>
+                <span class="fact reset-at">北京时间 12-20 06:02</span>
+              </span>
+            </button>
+          </div>
+        </section>
+
+      </div>
+    </div>
+  </main>
+</div>
+</body>
+</html>
