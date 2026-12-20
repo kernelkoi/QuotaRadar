@@ -79,6 +79,22 @@ async function refresh() {
   }
 }
 
+/** 额度详情页切换「按重置卡规划」：只重算计划曲线，不兑换重置卡。 */
+async function onCardPlan(payload: { windowKind: string; active: boolean }) {
+  const p = detailPool.value;
+  if (!p) return;
+  try {
+    if (payload.active) {
+      await api.startResetCardPlan(p.snapshot.platform, p.snapshot.pool_id, payload.windowKind);
+    } else {
+      await api.stopResetCardPlan(p.snapshot.platform, p.snapshot.pool_id, payload.windowKind);
+    }
+    await load();
+  } catch (e) {
+    loadError.value = String(e);
+  }
+}
+
 function go(t: string) {
   tab.value = t as Tab;
   detail.value = null;
@@ -440,6 +456,7 @@ function onIntelRead(payload: IntelReadPayload) {
               @go="go"
               @planner="openPlanner"
               @read="onIntelRead"
+              @cardplan="onCardPlan"
             />
             <div v-else class="empty-state">
               <h3>未找到该额度窗口</h3>

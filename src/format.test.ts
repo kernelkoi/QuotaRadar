@@ -117,6 +117,11 @@ function evalOf(remaining: number, reserve: number, projected: number): PlanEval
     projected_reset_remaining: projected,
     window_ended: false,
     temp_boost: false,
+    anchored: false,
+    anchor_reason: null,
+    anchor_at: null,
+    plan_deadline: null,
+    anchor_remaining: null,
   };
 }
 

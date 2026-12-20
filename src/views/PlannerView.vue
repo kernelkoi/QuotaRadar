@@ -538,6 +538,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             <div class="v">{{ view.eval ? fmtPct(view.eval.progress * 100, 1) : '—' }}</div>
             <div class="s" v-if="view.eval && isShortWindow(view.window.window_minutes)">已过 {{ (view.eval.elapsed_days * 24).toFixed(1) }} 小时 / {{ Math.round((view.window.window_minutes ?? 0) / 60) }} 小时</div>
             <div class="s" v-else-if="view.eval">第 {{ view.eval.day_index }} 天 / 共 {{ Math.ceil(view.eval.total_days) }} 天 · 已过 {{ view.eval.elapsed_days.toFixed(2) }} 天</div>
+            <div class="s" v-if="view.eval?.anchored">计划已重算 · 截止 {{ fmtShortDateTime(view.eval.plan_deadline) }}<template v-if="view.eval.anchor_remaining !== null"> · 基线 {{ fmtPct(view.eval.anchor_remaining!, 1) }}</template></div>
             <div class="s" v-else>—</div>
           </div>
           <div class="metric">

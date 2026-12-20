@@ -1,5 +1,6 @@
-use crate::engine::{build_dashboard, build_history_view, build_planner_view, AppState, Dashboard, HistoryView, PlannerView};
+use crate::engine::{build_dashboard, build_history_view, build_planner_view, start_card_plan, stop_card_plan, AppState, Dashboard, HistoryView, PlannerView};
 use crate::models::{IntelItem, Settings};
+use crate::planner::PlanAnchor;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
@@ -28,6 +29,18 @@ pub fn get_planner(state: State<'_, Arc<AppState>>, platform: String, pool_id: S
 #[tauri::command(async)]
 pub fn get_history(state: State<'_, Arc<AppState>>, platform: String, pool_id: String, window_kind: String) -> Result<HistoryView, String> {
     build_history_view(&state, &platform, &pool_id, &window_kind)
+}
+
+/// 用户在额度详情页主动启用「按重置卡规划」：以当前剩余为基线、卡过期时间为计划截止。
+/// 只重算计划曲线，不兑换重置卡。
+#[tauri::command(async)]
+pub fn start_reset_card_plan(state: State<'_, Arc<AppState>>, platform: String, pool_id: String, window_kind: String) -> Result<PlanAnchor, String> {
+    start_card_plan(&state, &platform, &pool_id, &window_kind)
+}
+
+#[tauri::command(async)]
+pub fn stop_reset_card_plan(state: State<'_, Arc<AppState>>, platform: String, pool_id: String, window_kind: String) -> Result<(), String> {
+    stop_card_plan(&state, &platform, &pool_id, &window_kind)
 }
 
 #[tauri::command(async)]

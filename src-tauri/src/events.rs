@@ -18,6 +18,7 @@ pub enum AnomalyKind {
     PartialRecovery,
     ResetTimeChanged,
     QuotaRuleChange,
+    QuotaDrop,
     AccountSwitch,
 }
 
@@ -29,12 +30,19 @@ impl AnomalyKind {
             AnomalyKind::PartialRecovery => "partial_recovery",
             AnomalyKind::ResetTimeChanged => "reset_time_changed",
             AnomalyKind::QuotaRuleChange => "quota_rule_change",
+            AnomalyKind::QuotaDrop => "quota_drop",
             AnomalyKind::AccountSwitch => "account_switch",
         }
     }
     /// 异常恢复类事件需要二次采样确认，避免接口抖动误报
     pub fn needs_confirmation(&self) -> bool {
-        matches!(self, AnomalyKind::EarlyReset | AnomalyKind::PartialRecovery | AnomalyKind::ResetTimeChanged)
+        matches!(
+            self,
+            AnomalyKind::EarlyReset
+                | AnomalyKind::PartialRecovery
+                | AnomalyKind::ResetTimeChanged
+                | AnomalyKind::QuotaDrop
+        )
     }
     /// 正常周期重置（含 5 小时短周期重置）也需要提醒用户；是否真正弹出由通知设置里的 reset 开关决定。
     pub fn notify(&self) -> bool {
@@ -110,7 +118,20 @@ pub fn classify(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anoma
         });
     }
 
-    // 3. 重置时间提前，或未到重置时间就出现大幅恢复
+    // 3. 额度大幅回落：用于识别“厂商撤销临时重置 / 临时加额”这类外部调整，
+    //    避免把它当作正常消耗、进而误判为消耗过快。只在两次采样间隔较短时判断。
+    if gain <= -FULL_JUMP && !prev_expired && elapsed <= PENDING_TTL {
+        return Some(Anomaly {
+            kind: AnomalyKind::QuotaDrop,
+            title: "额度大幅回落".into(),
+            detail: format!(
+                "未到重置时间，剩余额度 {:.1}% → {:.1}%（{:.1} 个百分点），疑似临时额度调整撤销。",
+                prev.remaining, new.remaining, gain
+            ),
+        });
+    }
+
+    // 4. 重置时间提前，或未到重置时间就出现大幅恢复
     if resets_moved_earlier {
         return Some(Anomaly {
             kind: AnomalyKind::EarlyReset,
@@ -214,6 +235,7 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
         let pending: Option<Pending> = store.get_kv(&key).and_then(|s| serde_json::from_str(&s).ok());
         let prev = store.last_sample_before(&snap.platform, &snap.pool_id, &w.kind, now - 60 * 86400, snap.captured_at);
 
+        let mut rejected_pending = false;
         if let Some(p) = pending {
             let same_resets = match (p.observed_resets_at, w.resets_at) {
                 (Some(a), Some(b)) => (a - b).abs() <= RESET_SHIFT_TOLERANCE,
@@ -226,7 +248,7 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
             store.delete_kv(&key);
             if confirmed {
                 let kind = p.kind.clone();
-                let notify = matches!(kind.as_str(), "early_reset" | "partial_recovery" | "reset_time_changed");
+                let notify = matches!(kind.as_str(), "early_reset" | "partial_recovery" | "reset_time_changed" | "quota_drop");
                 events.push(NewEvent {
                     platform: snap.platform.clone(),
                     pool_id: snap.pool_id.clone(),
@@ -239,6 +261,12 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
                 continue; // 已确认的异常不再与上一采样重复比较
             }
             // 未被确认：视为接口抖动，丢弃；继续按常规比较（可能与 last 相同，不产生事件）
+            rejected_pending = true;
+        }
+
+        // 刚丢弃一次未确认的抖动后，不再拿抖动值当基线比较，避免把回落误判成额度调整。
+        if rejected_pending {
+            continue;
         }
 
         // 上一次采样严格早于本次（last_sample_before 已保证），无需再防同一秒的重复比较
@@ -470,5 +498,16 @@ mod tests {
         store.save_pool_snapshot(&snap(NOW, 80.0, reset, Some("…bbb222")));
         let b = analyze_snapshot(&store, &snap(NOW + 300, 80.0, reset, Some("…bbb222")), Some("…bbb222"), NOW + 300);
         assert!(b.events.iter().all(|e| e.kind != "account_switch"), "同一账户切换不应重复通知");
+    }
+
+    #[test]
+    fn large_drop_is_quota_adjustment_not_consumption() {
+        let reset = NOW + 5 * 86400;
+        let prev = st(80.0, Some(reset), Some(10080));
+        let new = st(50.0, Some(reset), Some(10080));
+        let a = classify(&prev, &new, NOW).unwrap();
+        assert_eq!(a.kind, AnomalyKind::QuotaDrop);
+        assert!(a.kind.needs_confirmation());
+        assert!(a.kind.notify());
     }
 }

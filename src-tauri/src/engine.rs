@@ -245,6 +245,39 @@ impl AppState {
                     let analysis = events::analyze_snapshot(&self.store, snap, prev_hint.as_deref(), now);
                     self.store.save_pool_snapshot(snap);
                     for ev in analysis.events {
+                        // 外部额度突变：先更新计划重锚点，再记事件与通知。
+                        if let Some(kind) = ev.window_kind.as_deref() {
+                            match ev.kind.as_str() {
+                                "normal_reset" => {
+                                    clear_plan_anchor(&self.store, &snap.platform, &snap.pool_id, kind);
+                                }
+                                "early_reset" | "partial_recovery" | "reset_time_changed" | "quota_rule_change" | "quota_drop" => {
+                                    if let Some(w) = snap.windows.iter().find(|w| w.kind == kind) {
+                                        if let Some(r) = w.resets_at {
+                                            let anchor = planner::PlanAnchor {
+                                                at: now,
+                                                remaining: w.remaining_percent.clamp(0.0, 100.0),
+                                                deadline: r,
+                                                cycle_resets_at: r,
+                                                reason: ev.kind.clone(),
+                                            };
+                                            save_plan_anchor(&self.store, &snap.platform, &snap.pool_id, kind, &anchor);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        // 临时加速只服务于“重置前把额度用掉”的场景：确认真实重置后自动关闭，
+                        // 避免布尔开关永久生效、继续加速新周期。
+                        if matches!(ev.kind.as_str(), "normal_reset" | "early_reset") {
+                            let pool_id = snap.pool_id.clone();
+                            self.patch_settings(|s| {
+                                if let Some(p) = s.plans.get_mut(&pool_id) {
+                                    p.temp_boost = false;
+                                }
+                            });
+                        }
                         self.record_event(&ev);
                         if ev.notify {
                             let win_label = ev
@@ -267,6 +300,19 @@ impl AppState {
                                 (format!("QuotaRadar · {} · {}", snap.pool_label, ev.title), body, "anomaly")
                             };
                             notices.push(Notice { title, body, kind: kind.into() });
+                        }
+                    }
+                    // 清理已过期或已不适用于当前窗口的锚点；重置卡被兑换 / 替换 / 过期后
+                    // 自动恢复普通截止时间，避免继续按旧卡规划。
+                    for w in &snap.windows {
+                        let Some(r) = w.resets_at else { continue };
+                        let Some(a) = load_plan_anchor(&self.store, &snap.platform, &snap.pool_id, &w.kind) else { continue };
+                        let card_stale = a.reason == "reset_card"
+                            && !earliest_card_deadline(snap, r, now)
+                                .map(|e| (e - a.deadline).abs() <= 120)
+                                .unwrap_or(false);
+                        if !planner::anchor_is_active(&a, r, now) || card_stale {
+                            clear_plan_anchor(&self.store, &snap.platform, &snap.pool_id, &w.kind);
                         }
                     }
                     if analysis.needs_recheck {
@@ -501,6 +547,10 @@ pub struct WindowView {
     pub eval: Option<PlanEval>,
     pub pace: Pace,
     pub plan: PlanConfig,
+    /// 当前窗口的重锚点（外部额度突变或重置卡临期规划）。
+    pub anchor: Option<planner::PlanAnchor>,
+    /// 可用重置卡中最早、且早于本窗口重置时间的过期时间。
+    pub card_deadline: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -649,19 +699,26 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
 
         let mut windows_out = Vec::new();
         for w in &snap.windows {
-            // 只取当前窗口内的采样估算近期速度，避免上一周期的采样污染斜率
+            let anchor = match w.resets_at {
+                Some(r) => active_plan_anchor(&state.store, &snap.platform, &snap.pool_id, &w.kind, r, now),
+                None => None,
+            };
+            // 只取当前窗口内的采样估算近期速度，避免上一周期的采样污染斜率；
+            // 重锚后只用锚点之后的采样，避免重置跳变把斜率带偏。
             let since = planner::window_sample_since(recent_since, w.resets_at, w.window_minutes);
-            let samples = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, since);
+            let pace_since = anchor.as_ref().map(|a| a.at.max(since)).unwrap_or(since);
+            let samples = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, pace_since);
             let pts: Vec<SamplePoint> = samples
                 .iter()
                 .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
                 .collect();
             let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, plan.reserve_percent, now);
             let eval = match (w.window_minutes, w.resets_at) {
-                (Some(m), Some(r)) => planner::eval_plan(&plan, m, r, w.remaining_percent, now),
+                (Some(m), Some(r)) => planner::eval_plan_with_anchor(&plan, m, r, w.remaining_percent, now, anchor.as_ref()),
                 _ => None,
             };
-            windows_out.push(WindowView { window: w.clone(), eval, pace, plan: plan.clone() });
+            let card_deadline = w.resets_at.and_then(|r| earliest_card_deadline(&snap, r, now));
+            windows_out.push(WindowView { window: w.clone(), eval, pace, plan: plan.clone(), anchor, card_deadline });
         }
         // 固定展示顺序：周额度在前，5 小时（短周期）在后
         windows_out.sort_by_key(|wv| window_order_rank(&wv.window));
@@ -767,8 +824,73 @@ fn planner_sample(r: &SampleRow) -> PlannerSample {
     }
 }
 
-/// 一个周期的计划剩余曲线：从周期起点到重置时间均分 60 段（61 个点）。
-fn plan_curve(cfg: &PlanConfig, resets_at: i64, window_minutes: i64) -> Vec<CurvePoint> {
+/// 计划重锚点按平台 / 池 / 窗口分别保存；普通采样不会改写它，只有确认的外部额度突变或
+/// 用户主动启用重置卡临期规划时才会更新。
+fn plan_anchor_key(platform: &str, pool_id: &str, window_kind: &str) -> String {
+    format!("plan_anchor:{platform}:{pool_id}:{window_kind}")
+}
+
+fn load_plan_anchor(store: &Store, platform: &str, pool_id: &str, window_kind: &str) -> Option<planner::PlanAnchor> {
+    store
+        .get_kv(&plan_anchor_key(platform, pool_id, window_kind))
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn save_plan_anchor(store: &Store, platform: &str, pool_id: &str, window_kind: &str, anchor: &planner::PlanAnchor) {
+    if let Ok(js) = serde_json::to_string(anchor) {
+        store.set_kv(&plan_anchor_key(platform, pool_id, window_kind), &js);
+    }
+}
+
+fn clear_plan_anchor(store: &Store, platform: &str, pool_id: &str, window_kind: &str) {
+    store.delete_kv(&plan_anchor_key(platform, pool_id, window_kind));
+}
+
+fn active_plan_anchor(
+    store: &Store,
+    platform: &str,
+    pool_id: &str,
+    window_kind: &str,
+    resets_at: i64,
+    now: i64,
+) -> Option<planner::PlanAnchor> {
+    load_plan_anchor(store, platform, pool_id, window_kind)
+        .filter(|a| planner::anchor_is_active(a, resets_at, now))
+}
+
+/// 最早到期的可用重置卡；只有过期时间早于当前窗口重置时间时才值得为它提前加速。
+fn earliest_card_deadline(snap: &PoolSnapshot, resets_at: i64, now: i64) -> Option<i64> {
+    let credits = snap.reset_credits.as_ref()?;
+    if credits.available_count <= 0 {
+        return None;
+    }
+    credits
+        .credits
+        .iter()
+        .filter_map(|c| c.expires_at)
+        .filter(|e| *e > now && *e < resets_at)
+        .min()
+}
+
+/// 一个周期的计划剩余曲线：没有重锚点时从周期起点到重置时间；有重锚点时从锚点到计划截止。
+fn plan_curve(
+    cfg: &PlanConfig,
+    resets_at: i64,
+    window_minutes: i64,
+    anchor: Option<&planner::PlanAnchor>,
+) -> Vec<CurvePoint> {
+    if let Some(a) = anchor {
+        let span = (a.deadline - a.at).max(1) as f64;
+        return (0..=60)
+            .map(|i| {
+                let p = i as f64 / 60.0;
+                CurvePoint {
+                    ts: a.at + (p * span) as i64,
+                    plan_remaining: planner::plan_remaining_with_baseline(cfg, a.remaining, p),
+                }
+            })
+            .collect();
+    }
     let dur = window_minutes as i64 * 60;
     let start = resets_at - dur;
     (0..=60)
@@ -777,6 +899,51 @@ fn plan_curve(cfg: &PlanConfig, resets_at: i64, window_minutes: i64) -> Vec<Curv
             CurvePoint { ts: start + (p * dur as f64) as i64, plan_remaining: planner::plan_remaining_at(cfg, p) }
         })
         .collect()
+}
+
+/// 用户在额度详情页主动启用「按重置卡规划」：以当前剩余为基线、卡过期时间为计划截止。
+pub fn start_card_plan(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<planner::PlanAnchor, String> {
+    let now = now_ts();
+    let settings = state.settings();
+    let snaps = state.store.load_pool_snapshots();
+    let snap = snaps
+        .iter()
+        .find(|s| s.platform == platform && s.pool_id == pool_id)
+        .ok_or_else(|| "未找到该额度池的采集数据".to_string())?;
+    let w = snap
+        .windows
+        .iter()
+        .find(|w| w.kind == window_kind)
+        .ok_or_else(|| "该额度池没有此窗口".to_string())?;
+    let resets_at = w.resets_at.ok_or_else(|| "该窗口缺少重置时间，无法用重置卡规划".to_string())?;
+    if w.remaining_percent <= 0.0 {
+        return Err("当前剩余额度为 0，无需按重置卡规划".into());
+    }
+    let plan = state.plan_for(&settings, pool_id);
+    if w.remaining_percent <= plan.reserve_percent {
+        return Err("当前剩余已不高于应急储备，无需用重置卡加速".into());
+    }
+    let deadline = earliest_card_deadline(snap, resets_at, now)
+        .ok_or_else(|| "当前没有早于周期重置的可用重置卡".to_string())?;
+    let anchor = planner::PlanAnchor {
+        at: now,
+        remaining: w.remaining_percent.clamp(0.0, 100.0),
+        deadline,
+        cycle_resets_at: resets_at,
+        reason: "reset_card".into(),
+    };
+    save_plan_anchor(&state.store, platform, pool_id, window_kind, &anchor);
+    Ok(anchor)
+}
+
+/// 关闭「按重置卡规划」，恢复接口给出的正常重置截止时间。
+pub fn stop_card_plan(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<(), String> {
+    if let Some(a) = load_plan_anchor(&state.store, platform, pool_id, window_kind) {
+        if a.reason == "reset_card" {
+            clear_plan_anchor(&state.store, platform, pool_id, window_kind);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -796,6 +963,8 @@ pub struct PlannerView {
     pub samples: Vec<PlannerSample>,
     pub daily_budgets: Vec<DayBudget>,
     pub events: Vec<EventItem>,
+    pub anchor: Option<planner::PlanAnchor>,
+    pub card_deadline: Option<i64>,
 }
 
 pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<PlannerView, String> {
@@ -812,8 +981,12 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         .find(|w| w.kind == window_kind)
         .ok_or_else(|| "该额度池没有此窗口".to_string())?;
     let plan = state.plan_for(&settings, &snap.pool_id);
+    let anchor = match w.resets_at {
+        Some(r) => active_plan_anchor(&state.store, &snap.platform, &snap.pool_id, &w.kind, r, now),
+        None => None,
+    };
     let eval = match (w.window_minutes, w.resets_at) {
-        (Some(m), Some(r)) => planner::eval_plan(&plan, m, r, w.remaining_percent, now),
+        (Some(m), Some(r)) => planner::eval_plan_with_anchor(&plan, m, r, w.remaining_percent, now, anchor.as_ref()),
         _ => None,
     };
     // 只查询当前窗口内采样（最多回溯 60 天），避免每次读取整段历史
@@ -823,6 +996,7 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
     };
     let samples_all = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, sample_since);
     let pace_since = planner::window_sample_since(now - 24 * 3600, w.resets_at, w.window_minutes);
+    let pace_since = anchor.as_ref().map(|a| a.at.max(pace_since)).unwrap_or(pace_since);
     let pts: Vec<SamplePoint> = samples_all
         .iter()
         .filter(|s| s.captured_at >= pace_since)
@@ -835,15 +1009,16 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
             // 当前窗口内的采样；Codex 短窗口的 resetsAt 每次采集会顺延，采样时间可能比窗口起点早几秒
             let start = resets - mins * 60;
             let window_samples: Vec<PlannerSample> = samples_all.iter().filter(|s| s.captured_at >= start - 120).map(planner_sample).collect();
-            (plan_curve(&plan, resets, mins), window_samples)
+            (plan_curve(&plan, resets, mins, anchor.as_ref()), window_samples)
         }
         _ => (vec![], vec![]),
     };
 
-    let daily_budgets = match w.window_minutes {
-        Some(m) => planner::daily_budgets(&plan, m),
-        None => vec![],
+    let daily_budgets = match (w.window_minutes, w.resets_at) {
+        (Some(m), Some(r)) => planner::daily_budgets_with_anchor(&plan, m, r, anchor.as_ref(), now),
+        _ => vec![],
     };
+    let card_deadline = w.resets_at.and_then(|r| earliest_card_deadline(snap, r, now));
     let events = state
         .store
         .list_pool_events(&snap.platform, &snap.pool_id, Some(w.kind.as_str()), 50);
@@ -864,6 +1039,8 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         samples,
         daily_budgets,
         events,
+        anchor,
+        card_deadline,
     })
 }
 
@@ -925,7 +1102,7 @@ pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, windo
         .iter()
         .skip(cycles.len().saturating_sub(HISTORY_MAX_CYCLES))
         .map(|c| match (c.resets_at, c.window_minutes) {
-            (Some(r), Some(m)) if m > 0 => plan_curve(&plan, r, m),
+            (Some(r), Some(m)) if m > 0 => plan_curve(&plan, r, m, None),
             _ => vec![],
         })
         .collect();
@@ -1615,5 +1792,39 @@ mod tests {
 
         assert!(state.set_db_integrity(Ok(())), "恢复后需要撤下提示");
         assert_eq!(build_dashboard(&state).runtime.db_integrity_error, None);
+    }
+
+    #[test]
+    fn card_plan_uses_card_expiry_and_can_be_stopped() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let mut snap = test_snapshot("codex", "codex:codex", "codex-app-server", now, 70.0, now + 5 * 86400, 10080);
+        snap.windows[0].kind = "weekly".into();
+        snap.windows[0].label = "周额度".into();
+        snap.reset_credits = Some(ResetCredits {
+            available_count: 1,
+            credits: vec![ResetCredit {
+                id: "c1".into(),
+                title: Some("重置卡".into()),
+                description: None,
+                status: "available".into(),
+                granted_at: Some(now - 86400),
+                expires_at: Some(now + 2 * 86400),
+            }],
+        });
+        state.store.save_pool_snapshot(&snap);
+
+        let anchor = start_card_plan(&state, "codex", "codex:codex", "weekly").unwrap();
+        assert_eq!(anchor.reason, "reset_card");
+        assert_eq!(anchor.deadline, now + 2 * 86400);
+        let pv = build_planner_view(&state, "codex", "codex:codex", "weekly").unwrap();
+        assert!(pv.anchor.is_some());
+        assert!(pv.eval.as_ref().unwrap().anchored);
+        assert_eq!(pv.eval.as_ref().unwrap().plan_deadline, Some(now + 2 * 86400));
+
+        stop_card_plan(&state, "codex", "codex:codex", "weekly").unwrap();
+        let pv = build_planner_view(&state, "codex", "codex:codex", "weekly").unwrap();
+        assert!(pv.anchor.is_none());
+        assert!(!pv.eval.as_ref().unwrap().anchored);
     }
 }

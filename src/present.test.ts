@@ -77,6 +77,8 @@ function windowOf(window: Partial<QuotaWindow> = {}, evalView: PlanEval | null =
     eval: evalView,
     pace: NO_PACE,
     plan: PLAN,
+    anchor: null,
+    card_deadline: null,
   };
 }
 
@@ -98,6 +100,11 @@ function evalOf(status: PlanEval['status'], deviation: number, windowEnded = fal
     projected_reset_remaining: 3.2,
     window_ended: windowEnded,
     temp_boost: false,
+    anchored: false,
+    anchor_reason: null,
+    anchor_at: null,
+    plan_deadline: null,
+    anchor_remaining: null,
   };
 }
 

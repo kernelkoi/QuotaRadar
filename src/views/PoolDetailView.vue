@@ -19,6 +19,7 @@ const emit = defineEmits<{
   (e: 'go', tab: string): void;
   (e: 'planner', target: { poolId: string; windowKind: string }): void;
   (e: 'read', payload: IntelReadPayload): void;
+  (e: 'cardplan', payload: { windowKind: string; active: boolean }): void;
 }>();
 
 function paceText(w: WindowView): string {
@@ -56,6 +57,34 @@ const windowStart = computed(() => {
   return w.window.resets_at - w.window.window_minutes * 60;
 });
 const modeLabel = computed(() => (props.wv.plan.mode === 'uniform' ? '均匀消耗' : '前置消耗'));
+const cardPlanActive = computed(() => props.wv.anchor?.reason === 'reset_card');
+const anchorReasonLabel = computed(() => {
+  const r = props.wv.eval?.anchor_reason;
+  if (r === 'reset_card') return '重置卡临期规划';
+  if (r === 'early_reset') return '提前重置后重算';
+  if (r === 'partial_recovery') return '额度恢复后重算';
+  if (r === 'reset_time_changed') return '重置时间变化后重算';
+  if (r === 'quota_rule_change') return '额度规则变化后重算';
+  if (r === 'quota_drop') return '额度回落后重算';
+  return '外部额度调整后重算';
+});
+function toggleCardPlan() {
+  emit('cardplan', { windowKind: props.wv.window.kind, active: !cardPlanActive.value });
+}
+// 按卡到期规划所需的日均消耗：只提示可行性，不自动封顶或替用户改目标
+const cardPaceWarning = computed(() => {
+  const e = props.wv.eval;
+  if (!e?.anchored || e.anchor_reason !== 'reset_card' || e.plan_deadline === null) return '';
+  const days = (e.plan_deadline - props.now) / 86400;
+  if (days <= 0) return '';
+  const base = e.anchor_remaining ?? e.actual_remaining;
+  const required = Math.max(0, base - e.reserve_percent) / days;
+  const recent = props.wv.pace.burn_per_day;
+  if (recent !== null && required > Math.max(recent * 2, 0.1)) {
+    return `按卡规划需约 ${required.toFixed(1)}%/天，明显高于近期速度 ${recent.toFixed(1)}%/天，可能难以用完。`;
+  }
+  return '';
+});
 const phaseSummary = computed(() => {
   const plan = props.wv.plan;
   if (plan.mode !== 'front_loaded' || !plan.phases.length) return '';
@@ -120,6 +149,14 @@ const hasBothWindows = computed(
             {{ wv.eval ? fmtPct(wv.eval.progress * 100, 0) : '—' }}
             <span v-if="wv.eval && isShortWindow(wv.window.window_minutes)">· 共 {{ Math.round((wv.window.window_minutes ?? 0) / 60) }} 小时窗口</span>
             <span v-else-if="wv.eval">· 第 {{ wv.eval.day_index }} 天 / 共 {{ Math.ceil(wv.eval.total_days) }} 天</span>
+          </span>
+        </div>
+        <div v-if="wv.eval?.anchored" class="def-row">
+          <span class="k">计划状态</span>
+          <span class="v">
+            {{ anchorReasonLabel }}
+            <span v-if="wv.eval.plan_deadline">· 截止 {{ fmtDateTime(wv.eval.plan_deadline) }}</span>
+            <span v-if="wv.eval.anchor_remaining !== null">· 基线 {{ fmtPct(wv.eval.anchor_remaining!, 1) }}</span>
           </span>
         </div>
         <div class="def-row">
@@ -218,6 +255,13 @@ const hasBothWindows = computed(
         </div>
         <div v-else class="credit-sub">暂无可用重置卡</div>
       </div>
+      <div v-if="cardPlanActive || wv.card_deadline" class="credit-action">
+        <button class="link-btn plain" @click="toggleCardPlan">
+          {{ cardPlanActive ? '恢复普通计划' : `按卡到期规划（${fmtDateTime(wv.card_deadline!)}）` }}
+        </button>
+        <span class="credit-sub">只重算计划截止时间，不兑换重置卡</span>
+      </div>
+      <div v-if="cardPaceWarning" class="credit-sub warn-text">{{ cardPaceWarning }}</div>
     </section>
 
     <!-- 数据来源 -->

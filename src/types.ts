@@ -70,6 +70,22 @@ export interface PlanEval {
   projected_reset_remaining: number;
   window_ended: boolean;
   temp_boost: boolean;
+  /** 是否使用了外部额度突变后的重锚点 */
+  anchored: boolean;
+  anchor_reason: string | null;
+  anchor_at: number | null;
+  /** 本段计划的截止时间（重置卡临期规划时为卡过期时间） */
+  plan_deadline: number | null;
+  anchor_remaining: number | null;
+}
+
+/** 计划重锚点：外部额度突变或用户启用重置卡临期规划后重新计算计划的起点 */
+export interface PlanAnchor {
+  at: number;
+  remaining: number;
+  deadline: number;
+  cycle_resets_at: number;
+  reason: string;
 }
 
 export interface Pace {
@@ -90,6 +106,9 @@ export interface WindowView {
   eval: PlanEval | null;
   pace: Pace;
   plan: PlanConfig;
+  anchor: PlanAnchor | null;
+  /** 可用重置卡中最早、且早于本窗口重置时间的过期时间 */
+  card_deadline: number | null;
 }
 
 export interface IntelItem {
@@ -287,4 +306,6 @@ export interface PlannerView {
   samples: PlannerSample[];
   daily_budgets: DayBudget[];
   events: EventItem[];
+  anchor: PlanAnchor | null;
+  card_deadline: number | null;
 }

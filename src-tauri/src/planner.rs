@@ -119,10 +119,47 @@ pub fn used_fraction(cfg: &PlanConfig, progress: f64) -> f64 {
 /// 计划剩余额度 = 应急储备 + (100% - 应急储备) × 原始理想剩余比例。
 /// 启用临时加速时对原始理想剩余比例做幂次压缩（更快消耗），应急储备保持不变。
 pub fn plan_remaining_at(cfg: &PlanConfig, progress: f64) -> f64 {
+    plan_remaining_with_baseline(cfg, 100.0, progress)
+}
+
+/// 以某个剩余额度为基线计算计划剩余：应急储备固定在下方，基线以上的部分按同一形状消耗。
+/// 临时重置、部分恢复后以观测到的剩余额度为新基线重算，避免继续沿用旧周期的满额曲线。
+pub fn plan_remaining_with_baseline(cfg: &PlanConfig, baseline: f64, progress: f64) -> f64 {
     let reserve = cfg.reserve_percent.clamp(0.0, 50.0);
+    let baseline = baseline.clamp(0.0, 100.0);
+    if baseline <= reserve {
+        // 已跌破应急储备：不再给出可继续消耗的计划空间，保持当前剩余即可。
+        return baseline;
+    }
     let raw_remaining = (1.0 - used_fraction(cfg, progress)).clamp(0.0, 1.0);
     let effective = if cfg.temp_boost { raw_remaining.powf(1.5) } else { raw_remaining };
-    reserve + (100.0 - reserve) * effective
+    reserve + (baseline - reserve) * effective
+}
+
+/// 计划重锚点：外部额度突变（提前重置、部分恢复、重置时间变化、额度回落）或用户启用
+/// 重置卡临期规划后，以当时观测到的剩余额度为起点重新计算计划曲线。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PlanAnchor {
+    /// 重锚时刻
+    pub at: i64,
+    /// 重锚时观测到的剩余额度（0..100）
+    pub remaining: f64,
+    /// 本段计划的截止时间：通常是周期重置时间；重置卡临期规划时为卡过期时间
+    pub deadline: i64,
+    /// 重锚时接口返回的周期重置时间，用于识别锚点是否已过期 / 失效
+    pub cycle_resets_at: i64,
+    /// early_reset | partial_recovery | reset_time_changed | quota_rule_change | quota_drop | reset_card
+    pub reason: String,
+}
+
+/// 锚点是否仍适用于当前窗口。周期重置时间变化、锚点过期或时间倒挂时退回普通周期曲线。
+pub fn anchor_is_active(anchor: &PlanAnchor, resets_at: i64, now: i64) -> bool {
+    const TOLERANCE: i64 = 120;
+    anchor.deadline > now
+        && anchor.at <= now + TOLERANCE
+        && anchor.deadline > anchor.at
+        && (anchor.cycle_resets_at - resets_at).abs() <= TOLERANCE
+        && (0.0..=100.0).contains(&anchor.remaining)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -156,6 +193,13 @@ pub struct PlanEval {
     pub projected_reset_remaining: f64,
     pub window_ended: bool,
     pub temp_boost: bool,
+    /// 是否使用了外部突变后的重锚点
+    pub anchored: bool,
+    pub anchor_reason: Option<String>,
+    pub anchor_at: Option<i64>,
+    /// 本段计划的截止时间（普通周期为重置时间；重置卡临期规划为卡过期时间）
+    pub plan_deadline: Option<i64>,
+    pub anchor_remaining: Option<f64>,
 }
 
 pub fn eval_plan(
@@ -164,6 +208,18 @@ pub fn eval_plan(
     resets_at: i64,
     actual_remaining: f64,
     now: i64,
+) -> Option<PlanEval> {
+    eval_plan_with_anchor(cfg, window_minutes, resets_at, actual_remaining, now, None)
+}
+
+/// 与 `eval_plan` 相同，但可传入外部额度突变后的重锚点。
+pub fn eval_plan_with_anchor(
+    cfg: &PlanConfig,
+    window_minutes: i64,
+    resets_at: i64,
+    actual_remaining: f64,
+    now: i64,
+    anchor: Option<&PlanAnchor>,
 ) -> Option<PlanEval> {
     if window_minutes <= 0 {
         return None;
@@ -174,15 +230,28 @@ pub fn eval_plan(
     let td = window_minutes as f64 / 1440.0;
     let actual_remaining = actual_remaining.clamp(0.0, 100.0);
     let actual_used = 100.0 - actual_remaining;
-    let raw_ideal_remaining = (1.0 - used_fraction(cfg, progress)) * 100.0;
-    let plan_remaining = plan_remaining_at(cfg, progress);
+
+    let active = anchor.filter(|a| anchor_is_active(a, resets_at, now));
+    let (plan_progress, plan_span_secs, baseline, deadline) = match active {
+        Some(a) => (
+            ((now - a.at) as f64 / (a.deadline - a.at) as f64).clamp(0.0, 1.0),
+            (a.deadline - a.at) as f64,
+            a.remaining.clamp(0.0, 100.0),
+            a.deadline,
+        ),
+        None => (progress, window_secs, 100.0, resets_at),
+    };
+    let plan_td = plan_span_secs / 86400.0;
+
+    let raw_ideal_remaining = (1.0 - used_fraction(cfg, plan_progress)) * 100.0;
+    let plan_remaining = plan_remaining_with_baseline(cfg, baseline, plan_progress);
     let deviation = actual_remaining - plan_remaining;
     let reserve = cfg.reserve_percent.clamp(0.0, 50.0);
     let threshold = cfg.deviation_threshold_percent.max(0.0);
-    let projected_reset_remaining = if progress >= MIN_PROJECTION_PROGRESS {
-        (100.0 - actual_used / progress).clamp(0.0, 100.0)
+    let projected_reset_remaining = if plan_progress >= MIN_PROJECTION_PROGRESS {
+        (baseline - (baseline - actual_remaining) / plan_progress).clamp(0.0, 100.0)
     } else {
-        100.0
+        baseline
     };
     let status = if deviation > threshold {
         PlanStatus::Under
@@ -196,11 +265,16 @@ pub fn eval_plan(
     } else {
         PlanStatus::OnTrack
     };
+    // 周期进度 / 第几天仍按接口返回的真实周期展示，重锚只影响计划曲线本身。
     let pos_days = progress * td;
     let day_idx = (pos_days.floor() as u32).min((td.ceil() as u32).saturating_sub(1));
-    let day_end_days = ((day_idx as f64) + 1.0).min(td);
-    let p_end = if td > 0.0 { day_end_days / td } else { 1.0 };
-    let today_budget = (plan_remaining - plan_remaining_at(cfg, p_end)).max(0.0);
+    // 今日建议按当前计划段（重锚后到计划截止）的日界线计算。
+    let plan_pos_days = plan_progress * plan_td;
+    let plan_day_idx = (plan_pos_days.floor() as u32).min((plan_td.ceil() as u32).saturating_sub(1));
+    let plan_day_end_days = ((plan_day_idx as f64) + 1.0).min(plan_td);
+    let p_end = if plan_td > 0.0 { plan_day_end_days / plan_td } else { 1.0 };
+    let today_budget =
+        (plan_remaining - plan_remaining_with_baseline(cfg, baseline, p_end)).max(0.0);
     Some(PlanEval {
         progress,
         elapsed_days: pos_days,
@@ -218,6 +292,11 @@ pub fn eval_plan(
         projected_reset_remaining,
         window_ended: now >= resets_at,
         temp_boost: cfg.temp_boost,
+        anchored: active.is_some(),
+        anchor_reason: active.map(|a| a.reason.clone()),
+        anchor_at: active.map(|a| a.at),
+        plan_deadline: Some(deadline),
+        anchor_remaining: active.map(|_| baseline),
     })
 }
 
@@ -248,6 +327,46 @@ pub fn daily_budgets(cfg: &PlanConfig, window_minutes: i64) -> Vec<DayBudget> {
             }
         })
         .collect()
+}
+
+/// 重锚后的每日预算：只列出重锚时刻到计划截止之间的自然日，首尾两天按实际剩余时段折算。
+pub fn daily_budgets_with_anchor(
+    cfg: &PlanConfig,
+    window_minutes: i64,
+    resets_at: i64,
+    anchor: Option<&PlanAnchor>,
+    now: i64,
+) -> Vec<DayBudget> {
+    let Some(a) = anchor.filter(|a| anchor_is_active(a, resets_at, now)) else {
+        return daily_budgets(cfg, window_minutes);
+    };
+    let cycle_start = resets_at - window_minutes * 60;
+    let span_start = a.at.max(cycle_start);
+    let span_end = a.deadline.min(resets_at);
+    if span_end <= span_start {
+        return vec![];
+    }
+    let baseline = a.remaining.clamp(0.0, 100.0);
+    let span_secs = (a.deadline - a.at).max(1) as f64;
+    let mut out = Vec::new();
+    let mut day_start = span_start;
+    while day_start < span_end {
+        let day_end = (day_start + 86400).min(span_end);
+        let p0 = ((day_start - a.at) as f64 / span_secs).clamp(0.0, 1.0);
+        let p1 = ((day_end - a.at) as f64 / span_secs).clamp(0.0, 1.0);
+        let weight = (plan_remaining_with_baseline(cfg, baseline, p0)
+            - plan_remaining_with_baseline(cfg, baseline, p1))
+            .max(0.0);
+        let offset_days = (day_start - cycle_start) as f64 / 86400.0;
+        out.push(DayBudget {
+            day_index: ((day_start - cycle_start) / 86400).max(0) as u32 + 1,
+            weight_percent: weight,
+            start_offset_days: offset_days,
+            end_offset_days: (day_end - cycle_start) as f64 / 86400.0,
+        });
+        day_start = day_end;
+    }
+    out
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -944,5 +1063,74 @@ mod tests {
         assert!(estimate_ratio(&flat_weekly).is_none());
         assert!(estimate_ratio(&[]).is_none());
         assert!(estimate_ratio(&[pair(0, 0.0, Some(1000), 0.0, wr)]).is_none());
+    }
+
+    #[test]
+    fn anchor_rebalances_after_partial_recovery_with_same_deadline() {
+        let cfg = default_plan();
+        let resets_at = 1_800_000_000;
+        let window_minutes = 10080;
+        let cycle_start = resets_at - window_minutes * 60;
+        let now = cycle_start + 4 * 86400;
+        let anchor = PlanAnchor {
+            at: now,
+            remaining: 100.0,
+            deadline: resets_at,
+            cycle_resets_at: resets_at,
+            reason: "partial_recovery".into(),
+        };
+        let base = eval_plan(&cfg, window_minutes, resets_at, 100.0, now).unwrap();
+        let re = eval_plan_with_anchor(&cfg, window_minutes, resets_at, 100.0, now, Some(&anchor)).unwrap();
+        // 旧曲线会把中途恢复 100% 误判为消耗偏慢；重锚后偏差归零且仍有今日预算
+        assert_eq!(base.status, PlanStatus::Under);
+        assert_eq!(re.status, PlanStatus::OnTrack);
+        assert!(re.anchored);
+        approx(re.plan_remaining, 100.0);
+        assert!(re.today_budget > 0.0);
+        assert_eq!(re.plan_deadline, Some(resets_at));
+
+        let later = now + 86400;
+        let re2 = eval_plan_with_anchor(&cfg, window_minutes, resets_at, 90.0, later, Some(&anchor)).unwrap();
+        assert!(re2.plan_remaining < 100.0 && re2.plan_remaining > re.reserve_percent);
+        assert!(re2.anchored);
+    }
+
+    #[test]
+    fn card_anchor_uses_card_expiry_deadline() {
+        let cfg = default_plan();
+        let now = 1_900_000_000;
+        let resets_at = now + 5 * 86400;
+        let deadline = now + 2 * 86400;
+        let anchor = PlanAnchor {
+            at: now,
+            remaining: 60.0,
+            deadline,
+            cycle_resets_at: resets_at,
+            reason: "reset_card".into(),
+        };
+        let e = eval_plan_with_anchor(&cfg, 10080, resets_at, 60.0, now, Some(&anchor)).unwrap();
+        approx(e.plan_remaining, 60.0);
+        assert_eq!(e.plan_deadline, Some(deadline));
+        assert_eq!(e.anchor_reason.as_deref(), Some("reset_card"));
+        let budgets = daily_budgets_with_anchor(&cfg, 10080, resets_at, Some(&anchor), now);
+        assert_eq!(budgets.len(), 2);
+        assert!(budgets.iter().all(|b| b.weight_percent > 0.0));
+    }
+
+    #[test]
+    fn anchor_ignored_when_cycle_reset_moved() {
+        let cfg = default_plan();
+        let resets_at = 2_000_000_000;
+        let now = 1_900_000_000;
+        let anchor = PlanAnchor {
+            at: now,
+            remaining: 80.0,
+            deadline: now + 3 * 86400,
+            cycle_resets_at: resets_at,
+            reason: "early_reset".into(),
+        };
+        assert!(!anchor_is_active(&anchor, resets_at + 3600, now));
+        let e = eval_plan_with_anchor(&cfg, 10080, resets_at + 3600, 80.0, now, Some(&anchor)).unwrap();
+        assert!(!e.anchored);
     }
 }

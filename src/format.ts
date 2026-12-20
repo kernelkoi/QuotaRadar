@@ -142,6 +142,8 @@ export function eventKindLabel(kind: string): string {
       return '重置时间变化';
     case 'quota_rule_change':
       return '额度规则变化';
+    case 'quota_drop':
+      return '额度大幅回落';
     case 'account_switch':
       return '账户切换';
     default:

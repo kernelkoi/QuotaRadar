@@ -1531,6 +1531,13 @@ code {
   font-size: 12px;
   color: var(--text3);
 }
+.credit-action {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 8px;
+}
 
 .foot-link {
   display: flex;

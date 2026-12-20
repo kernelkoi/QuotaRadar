@@ -165,6 +165,8 @@ pub fn run() {
             commands::refresh_now,
             commands::get_planner,
             commands::get_history,
+            commands::start_reset_card_plan,
+            commands::stop_reset_card_plan,
             commands::get_intel,
             commands::mark_intel_read,
             commands::get_settings,
