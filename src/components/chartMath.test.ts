@@ -20,6 +20,7 @@ import {
   progressAt,
   recentDomain,
   resetMarks,
+  simplifyPoints,
   sortByCaptured,
   sortByTs,
   splitByGaps,
@@ -44,6 +45,60 @@ function curve(): CurvePoint[] {
     { ts: 200, plan_remaining: 100 },
   ];
 }
+
+test('simplifyPoints：共线点只留首尾，超出容差的拐点保留', () => {
+  const x = (p: { x: number; y: number }) => p.x;
+  const y = (p: { x: number; y: number }) => p.y;
+  // 完全共线的三点 → 只保留首尾
+  const collinear = [
+    { x: 0, y: 0 },
+    { x: 1, y: 1 },
+    { x: 2, y: 2 },
+  ];
+  assert.deepEqual(simplifyPoints(collinear, x, y, 0.5), [collinear[0], collinear[2]]);
+  // 中间点偏离直线 2px，容差 1px → 保留拐点
+  const bend = [
+    { x: 0, y: 0 },
+    { x: 1, y: 2 },
+    { x: 2, y: 0 },
+  ];
+  assert.deepEqual(simplifyPoints(bend, x, y, 1), bend);
+  // 同一拐点，容差 3px → 视为冗余，只留首尾
+  assert.deepEqual(simplifyPoints(bend, x, y, 3), [bend[0], bend[2]]);
+});
+
+test('simplifyPoints：少于三点或容差非正时原样返回', () => {
+  const x = (p: { x: number; y: number }) => p.x;
+  const y = (p: { x: number; y: number }) => p.y;
+  const two = [
+    { x: 0, y: 0 },
+    { x: 5, y: 5 },
+  ];
+  assert.deepEqual(simplifyPoints(two, x, y, 1), two);
+  const three = [
+    { x: 0, y: 0 },
+    { x: 1, y: 5 },
+    { x: 2, y: 0 },
+  ];
+  assert.deepEqual(simplifyPoints(three, x, y, 0), three);
+});
+
+test('simplifyPoints：结果保持原顺序且不改动原数组', () => {
+  const x = (p: { x: number; y: number }) => p.x;
+  const y = (p: { x: number; y: number }) => p.y;
+  const pts = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0.2 },
+    { x: 2, y: 5 },
+    { x: 3, y: 0.2 },
+    { x: 4, y: 0 },
+  ];
+  const snapshot = pts.slice();
+  const out = simplifyPoints(pts, x, y, 1);
+  assert.deepEqual(pts, snapshot); // 未改动原数组
+  assert.deepEqual(out, [pts[0], pts[2], pts[4]]); // 保留尖峰，两侧小幅波动去掉
+  for (let i = 1; i < out.length; i++) assert.ok(out[i].x > out[i - 1].x); // 顺序递增
+});
 
 test('planAt：空曲线、两端外侧与线性插值', () => {
   assert.equal(planAt([], 10), null);

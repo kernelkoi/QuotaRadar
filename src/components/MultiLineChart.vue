@@ -18,6 +18,7 @@ import {
   pointAt,
   recentDomain,
   resetMarks,
+  simplifyPoints,
   sortByCaptured,
   sortByTs,
   splitByGaps,
@@ -148,8 +149,12 @@ function planPathOf(sorted: CurvePoint[], a: number, b: number): string {
   return `M${pts.join('L')}`;
 }
 
+// 折线简化容差（像素）：只保留偏离直线超过它的拐点，平稳段压成直线，变化明显处才密集。
+const SIMPLIFY_TOL = 2;
+
 function lineOf(pts: PlannerSample[]): string {
-  return pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.captured_at).toFixed(1)},${y(p.remaining_percent).toFixed(1)}`).join(' ');
+  const kept = simplifyPoints(pts, (p) => x(p.captured_at), (p) => y(p.remaining_percent), SIMPLIFY_TOL);
+  return kept.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.captured_at).toFixed(1)},${y(p.remaining_percent).toFixed(1)}`).join(' ');
 }
 
 // 采样点较多时等距抽取少量标记点，避免标记在「现在」附近堆叠成杂乱形状

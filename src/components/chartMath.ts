@@ -220,6 +220,51 @@ export function pickMarkers(pts: MarkerPoint[], maxMarkers: number): MarkerPoint
   return out;
 }
 
+/**
+ * 道格拉斯–普克折线简化：保留偏离首尾连线超过 tol（与 px / py 同单位，通常为像素）的点，
+ * 其余视为冗余去掉。平稳段会被压成一条直线，变化剧烈的拐点附近则保留密集点。
+ * 点按给定顺序（通常按时间升序）；少于 3 个点或 tol 非正时原样返回。
+ */
+export function simplifyPoints<T>(pts: T[], px: (p: T) => number, py: (p: T) => number, tol: number): T[] {
+  const n = pts.length;
+  if (n <= 2 || !(tol > 0)) return pts.slice();
+  const xs = pts.map(px);
+  const ys = pts.map(py);
+  const keep = new Array<boolean>(n).fill(false);
+  keep[0] = true;
+  keep[n - 1] = true;
+  // 用显式栈代替递归，避免超长采样（周窗口上千点）时压爆调用栈
+  const stack: Array<[number, number]> = [[0, n - 1]];
+  while (stack.length) {
+    const [lo, hi] = stack.pop() as [number, number];
+    if (hi - lo < 2) continue;
+    const x1 = xs[lo];
+    const y1 = ys[lo];
+    const dx = xs[hi] - x1;
+    const dy = ys[hi] - y1;
+    const seg = Math.hypot(dx, dy);
+    let maxDist = -1;
+    let maxIdx = -1;
+    for (let i = lo + 1; i < hi; i++) {
+      const d =
+        seg === 0
+          ? Math.hypot(xs[i] - x1, ys[i] - y1)
+          : Math.abs(dy * xs[i] - dx * ys[i] + xs[hi] * y1 - ys[hi] * x1) / seg;
+      if (d > maxDist) {
+        maxDist = d;
+        maxIdx = i;
+      }
+    }
+    if (maxDist > tol) {
+      keep[maxIdx] = true;
+      stack.push([lo, maxIdx], [maxIdx, hi]);
+    }
+  }
+  const out: T[] = [];
+  for (let i = 0; i < n; i++) if (keep[i]) out.push(pts[i]);
+  return out;
+}
+
 // ============================ 视图模式 ============================
 
 /** 图表时间范围：最近（有数据的时段）/ 全周期（当前周期）/ 近 N 天（跨周期滚动回看） */

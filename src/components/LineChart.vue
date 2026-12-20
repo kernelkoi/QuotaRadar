@@ -19,6 +19,7 @@ import {
   pointAt,
   recentDomain,
   resetMarks,
+  simplifyPoints,
   sortByCaptured,
   sortByTs,
   splitByGaps,
@@ -173,8 +174,12 @@ const corridorPaths = computed(() => {
 const split = computed(() => splitByGaps(visibleSamples.value, props.gapSec));
 const solidRuns = computed(() => joinRuns(split.value, (br) => br.flat));
 
+// 折线简化容差（像素）：只保留偏离直线超过它的拐点，平稳段压成直线，变化明显处才密集。
+const SIMPLIFY_TOL = 2;
+
 function lineOf(pts: PlannerSample[]): string {
-  return pts.map((s, i) => `${i === 0 ? 'M' : 'L'}${x(s.captured_at).toFixed(1)},${y(s.remaining_percent).toFixed(1)}`).join(' ');
+  const kept = simplifyPoints(pts, (s) => x(s.captured_at), (s) => y(s.remaining_percent), SIMPLIFY_TOL);
+  return kept.map((s, i) => `${i === 0 ? 'M' : 'L'}${x(s.captured_at).toFixed(1)},${y(s.remaining_percent).toFixed(1)}`).join(' ');
 }
 
 const actualPaths = computed(() => solidRuns.value.map(lineOf));
@@ -207,20 +212,23 @@ const resets = computed(() => {
   return resetMarks(visibleSamples.value, sourceCurves.value, domain.value.a, spanMinutes.value).map((t) => ({ t, px: x(t) }));
 });
 
-// 曲线上的采样标记。周窗口动辄上千个采样，逐点渲染 circle 会让每次重绘都重建上千个
-// SVG 节点；这里按约 14px 间距等距抽取，点少时（如 5 小时窗口）全部保留。
-const markers = computed<MarkerPoint[]>(() =>
-  pickMarkers(
-    visibleSamples.value.map((s) => ({
-      x: x(s.captured_at),
-      y: y(s.remaining_percent),
-      at: s.captured_at,
-      remaining: s.remaining_percent,
-      key: s.captured_at,
-    })),
-    Math.max(8, Math.floor(plotW.value / 14) + 1)
-  )
-);
+// 曲线上的采样标记：只在简化后的折线拐点上画圆点（平稳段不再密密麻麻），
+// 再按约 14px 间距限量，避免标记堆叠成杂乱形状。
+const markers = computed<MarkerPoint[]>(() => {
+  const pts: MarkerPoint[] = [];
+  for (const run of solidRuns.value) {
+    for (const s of simplifyPoints(run, (p) => x(p.captured_at), (p) => y(p.remaining_percent), SIMPLIFY_TOL)) {
+      pts.push({
+        x: x(s.captured_at),
+        y: y(s.remaining_percent),
+        at: s.captured_at,
+        remaining: s.remaining_percent,
+        key: s.captured_at,
+      });
+    }
+  }
+  return pickMarkers(pts, Math.max(8, Math.floor(plotW.value / 14) + 1));
+});
 
 // X 轴刻度：落在整点 / 本地 0 点上；贴近两端的标签向外对齐，避免超出图框
 const xTicks = computed(() => {
