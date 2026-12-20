@@ -36,6 +36,8 @@ const props = defineProps<{
   now: number;
   windowStart: number | null;
   resetsAt: number | null;
+  /** 窗口时长（分钟）；缺省时按 windowStart/resetsAt 推算。显式 null 表示没有窗口时长，不开放「近 N 天」 */
+  windowMinutes?: number | null;
   reserve: number;
   threshold: number;
   /** 时间范围：最近 / 全周期 / 近 N 天；由父组件持有并记忆 */
@@ -62,7 +64,9 @@ const hasWindow = computed(
 );
 const daysMode = computed(() => props.mode === 'days');
 const spanMinutes = computed(() => (hasWindow.value ? ((props.resetsAt as number) - (props.windowStart as number)) / 60 : null));
-const canDays = computed(() => supportsDaysMode(spanMinutes.value));
+const canDays = computed(() =>
+  supportsDaysMode(props.windowMinutes === undefined ? spanMinutes.value : props.windowMinutes)
+);
 const daysLabel = computed(() => daysModeLabel(spanMinutes.value));
 
 // 图上可用的数据：「近 N 天」用跨周期历史，其余视图是当前周期内的采样与计划曲线

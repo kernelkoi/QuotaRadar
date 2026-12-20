@@ -4,6 +4,16 @@
 
 use time::{OffsetDateTime, UtcOffset};
 
+/// Unix 秒 → 本地日期 `YYYY-MM-DD`。
+pub fn fmt_local_date(ts: i64) -> String {
+    let dt = OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH);
+    let (dt, _) = match UtcOffset::current_local_offset() {
+        Ok(offset) => (dt.to_offset(offset), ""),
+        Err(_) => (dt, " UTC"),
+    };
+    format!("{:04}-{:02}-{:02}", dt.year(), u8::from(dt.month()), dt.day())
+}
+
 /// Unix 秒 → 本地时间 `YYYY-MM-DD HH:MM`；无法确定本地时区时退回 UTC 并加 ` UTC` 后缀。
 pub fn fmt_local_minute(ts: i64) -> String {
     let dt = OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH);

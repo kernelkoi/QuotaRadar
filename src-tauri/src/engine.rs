@@ -20,6 +20,7 @@ pub fn source_label(source: &str) -> &'static str {
     match source {
         "codex-app-server" => "真实采集 · Codex App Server",
         "agy-cli" => "真实采集 · agy usage --json",
+        "clash-profile" => "真实采集 · Clash Verge 订阅",
         "manual" => "手动输入",
         "mock" => "模拟数据",
         _ => "未知来源",
@@ -62,6 +63,11 @@ pub struct Notice {
 pub struct AppState {
     pub store: Store,
     pub client: reqwest::Client,
+    /// 访问本机服务（mihomo external-controller）专用：禁用系统代理，
+    /// 避免发往 127.0.0.1 的请求又被 7897 代理绕回自身。
+    pub local: reqwest::Client,
+    /// 7897 流量采样器的运行时状态（不持久化）。
+    pub traffic: Mutex<crate::traffic::TrafficRuntime>,
     settings: RwLock<Settings>,
     pub runtime: Mutex<RuntimeState>,
     pub cycle_lock: tokio::sync::Mutex<()>,
@@ -93,9 +99,15 @@ impl AppState {
             .user_agent(tokenusage::USER_AGENT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let local = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Arc::new(Self {
             store,
             client,
+            local,
+            traffic: Mutex::new(crate::traffic::TrafficRuntime::default()),
             settings: RwLock::new(settings),
             runtime: Mutex::new(RuntimeState::default()),
             cycle_lock: tokio::sync::Mutex::new(()),
@@ -141,6 +153,8 @@ impl AppState {
         let _guard = self.cycle_lock.lock().await;
         let notices = self.run_provider_cycle_inner(true).await;
         let new_items = self.run_intel_cycle_inner().await;
+        // 手动刷新顺带采一次流量（失败不影响额度/情报结果）
+        let _ = self.sample_traffic().await;
         (notices, new_items)
     }
 
@@ -194,14 +208,20 @@ impl AppState {
         };
         let codex_retry = retry_at(PLATFORM_CODEX);
         let agy_retry = retry_at(PLATFORM_AGY);
+        let clash_retry = retry_at(PLATFORM_CLASH);
 
-        // Codex（最长 25s）与 AGY（最长 45s）并行采集，缩短整体等待时间
-        let (codex_res, agy_res) = tokio::join!(
+        // Codex（最长 25s）、AGY（最长 45s）与机场额度（读本地文件）并行采集
+        let (codex_res, agy_res, clash_res) = tokio::join!(
             collect_unless(codex_retry, providers::collect_codex(settings.codex_enabled)),
-            collect_unless(agy_retry, providers::collect_agy(&settings, now))
+            collect_unless(agy_retry, providers::collect_agy(&settings, now)),
+            collect_unless(clash_retry, async { providers::collect_clash(&settings, now) })
         );
 
-        for (platform, retry_at, res) in [(PLATFORM_CODEX, codex_retry, codex_res), (PLATFORM_AGY, agy_retry, agy_res)] {
+        for (platform, retry_at, res) in [
+            (PLATFORM_CODEX, codex_retry, codex_res),
+            (PLATFORM_AGY, agy_retry, agy_res),
+            (PLATFORM_CLASH, clash_retry, clash_res),
+        ] {
             let Some(mut res) = res else {
                 // 退避中：沿用上次的失败状态与错误信息，只更新下次自动重试时间
                 let mut rt = self.runtime.lock().unwrap();
@@ -498,6 +518,7 @@ pub const MAX_MANUAL_WINDOW_MINUTES: i64 = 30 * 1440;
 pub fn sanitize_settings(s: &mut Settings) {
     s.refresh_provider_minutes = s.refresh_provider_minutes.clamp(1, 240);
     s.refresh_intel_minutes = s.refresh_intel_minutes.clamp(5, 240);
+    s.traffic_retention_days = s.traffic_retention_days.clamp(1, 365);
     if !matches!(s.theme.as_str(), "light" | "dark") {
         s.theme = "light".into();
     }
@@ -599,6 +620,16 @@ fn stale_after_secs(settings: &Settings) -> i64 {
     ((settings.refresh_provider_minutes as i64) * 60 * 2).max(600)
 }
 
+/// 机场额度只在 Clash Verge 刷新订阅时更新，刷新间隔通常以小时计，
+/// 因此用更宽的过期阈值（24 小时），避免卡片长期显示「数据已过期」。
+fn stale_after_secs_for(settings: &Settings, snap: &PoolSnapshot) -> i64 {
+    if snap.platform == PLATFORM_CLASH {
+        24 * 3600
+    } else {
+        stale_after_secs(settings)
+    }
+}
+
 /// 同一平台内的额度池展示顺序：Antigravity 的 Gemini Models 排在 Claude and GPT models 前面。
 fn pool_order_rank(snap: &PoolSnapshot) -> u8 {
     if snap.platform != PLATFORM_AGY {
@@ -671,6 +702,9 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
         if snap.platform == PLATFORM_AGY && settings.agy_mode == "off" {
             continue;
         }
+        if snap.platform == PLATFORM_CLASH && !settings.clash_quota_enabled {
+            continue;
+        }
         let plan = state.plan_for(&settings, &snap.pool_id);
         let provider_state = rt.providers.get(&snap.platform).map(|p| p.state.clone()).unwrap_or_default();
         let provider_msg = rt.providers.get(&snap.platform).and_then(|p| p.message.clone());
@@ -689,7 +723,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
                         "error_stale".to_string(),
                         format!("采集失败，显示的是上一次成功的数据{}", provider_msg.map(|m| format!("（{m}）")).unwrap_or_default()),
                     )
-                } else if now - snap.captured_at > stale_after_secs(&settings) {
+                } else if now - snap.captured_at > stale_after_secs_for(&settings, &snap) {
                     ("stale".to_string(), "数据已过期，显示的是上一次成功的数据".to_string())
                 } else {
                     ("live".to_string(), "实时采集".to_string())
@@ -753,7 +787,8 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     let platform_rank = |p: &str| match p {
         PLATFORM_CODEX => 0,
         PLATFORM_AGY => 1,
-        _ => 2,
+        PLATFORM_CLASH => 2,
+        _ => 3,
     };
     pools_out.sort_by(|a, b| {
         platform_rank(&a.snapshot.platform)
@@ -763,7 +798,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     });
 
     let mut providers_view: Vec<ProviderRuntime> = Vec::new();
-    for (platform, label) in [(PLATFORM_CODEX, "Codex"), (PLATFORM_AGY, "Antigravity")] {
+    for (platform, label) in [(PLATFORM_CODEX, "Codex"), (PLATFORM_AGY, "Antigravity"), (PLATFORM_CLASH, "机场额度")] {
         let entry = rt.providers.get(platform).cloned().unwrap_or(ProviderRuntime {
             platform: platform.into(),
             state: "idle".into(),
@@ -989,9 +1024,11 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         (Some(m), Some(r)) => planner::eval_plan_with_anchor(&plan, m, r, w.remaining_percent, now, anchor.as_ref()),
         _ => None,
     };
-    // 只查询当前窗口内采样（最多回溯 60 天），避免每次读取整段历史
+    // 只查询当前窗口内采样（最多回溯 60 天），避免每次读取整段历史；
+    // 没有窗口时长的窗口（如机场套餐按到期时间展示）整周期都可能超过 24 小时，按保留期取
     let sample_since = match (w.resets_at, w.window_minutes) {
         (Some(r), Some(m)) if m > 0 => (r - m * 60 - 120).max(now - 60 * 86400),
+        (_, None) => now - 60 * 86400,
         _ => now - 24 * 3600,
     };
     let samples_all = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, sample_since);
@@ -1010,6 +1047,13 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
             let start = resets - mins * 60;
             let window_samples: Vec<PlannerSample> = samples_all.iter().filter(|s| s.captured_at >= start - 120).map(planner_sample).collect();
             (plan_curve(&plan, resets, mins, anchor.as_ref()), window_samples)
+        }
+        // 没有窗口时长（机场套餐按到期时间展示，不参与规划）：只返回当前周期的实际采样，
+        // 不生成计划曲线，供额度规划图画出实际剩余曲线
+        (None, resets) => {
+            let current: Vec<PlannerSample> =
+                samples_all.iter().filter(|s| s.resets_at == resets).map(planner_sample).collect();
+            (vec![], current)
         }
         _ => (vec![], vec![]),
     };
@@ -1185,6 +1229,49 @@ mod tests {
         assert!(pv2.plan.temp_boost);
         assert!(pv2.eval.as_ref().unwrap().plan_remaining < before);
         assert_eq!(pv2.curve.last().unwrap().plan_remaining, 5.0);
+    }
+
+    #[test]
+    fn planner_view_without_window_minutes_returns_current_cycle_samples_only() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let old_reset = now - 3600;
+        let resets = now + 14 * 86400;
+        let clash_snap = |captured_at: i64, remaining: f64, resets_at: i64| PoolSnapshot {
+            platform: "clash".into(),
+            pool_id: "clash:test".into(),
+            pool_label: "测试机场 · 机场额度".into(),
+            plan_type: Some("订阅套餐".into()),
+            account_hint: None,
+            windows: vec![QuotaWindow {
+                kind: "billing".into(),
+                label: "本周期流量额度".into(),
+                used_percent: 100.0 - remaining,
+                remaining_percent: remaining,
+                window_minutes: None,
+                resets_at: Some(resets_at),
+            }],
+            reset_credits: None,
+            captured_at,
+            source: "clash-profile".into(),
+            is_real: true,
+            status: "ok".into(),
+            error: None,
+        };
+        // 上一周期采样（resets_at 不同）不应混入当前周期
+        state.store.save_pool_snapshot(&clash_snap(now - 2 * 3600, 10.0, old_reset));
+        // 当前周期采样，最早一条在 36 小时前（超过原先 24 小时回看范围）
+        state.store.save_pool_snapshot(&clash_snap(now - 36 * 3600, 70.0, resets));
+        state.store.save_pool_snapshot(&clash_snap(now - 3600, 55.0, resets));
+        state.store.save_pool_snapshot(&clash_snap(now, 50.0, resets));
+
+        let pv = build_planner_view(&state, "clash", "clash:test", "billing").unwrap();
+        assert!(pv.eval.is_none(), "无窗口时长的套餐不参与额度规划");
+        assert!(pv.curve.is_empty());
+        assert!(pv.daily_budgets.is_empty());
+        let times: Vec<i64> = pv.samples.iter().map(|s| s.captured_at).collect();
+        assert_eq!(times, vec![now - 36 * 3600, now - 3600, now]);
+        assert_eq!(pv.samples[0].remaining_percent, 70.0);
     }
 
     #[test]
@@ -1421,6 +1508,7 @@ mod tests {
         let mut s = Settings::default();
         s.codex_enabled = false;
         s.agy_mode = "off".into();
+        s.clash_quota_enabled = false;
         replace_settings(&state,s);
         state.run_provider_cycle().await;
         assert_eq!(state.store.samples("codex", "codex:codex", "short", 0).len(), 1);
@@ -1434,6 +1522,7 @@ mod tests {
         let mut s = Settings::default();
         s.codex_enabled = false;
         s.agy_mode = "manual".into();
+        s.clash_quota_enabled = false;
         s.agy_manual = AgyManual {
             short_remaining_percent: Some(70.0),
             short_resets_at: Some(now + 3600),

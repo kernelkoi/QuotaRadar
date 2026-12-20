@@ -32,6 +32,9 @@ withDefaults(
       <path d="M4 19h16" />
       <path d="M7 14.5 10.5 10l3.2 2.6L18 6.5" />
     </template>
+    <template v-else-if="name === 'traffic'">
+      <path d="M3 12h4l2.5 6L14 6l2 6h5" />
+    </template>
     <template v-else-if="name === 'intel'">
       <circle cx="12" cy="12" r="8.5" />
       <circle cx="12" cy="12" r="4" />

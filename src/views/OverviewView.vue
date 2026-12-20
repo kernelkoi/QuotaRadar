@@ -48,6 +48,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
           <span class="pool-name">{{ pool.snapshot.pool_label }}</span>
           <span class="pool-meta">
             <template v-if="pool.snapshot.plan_type">{{ pool.snapshot.plan_type }} · </template>{{ sourceShort(pool) }}
+            <template v-if="pool.snapshot.platform === 'clash'"> · 更新 {{ fmtBeijingShort(pool.snapshot.captured_at) }}</template>
             <template v-if="pool.data_status !== 'live'"> · <span class="pool-state" :class="sourceTone(pool)">{{ pool.data_status_text }}</span></template>
           </span>
         </div>
@@ -70,7 +71,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
             </span>
 
             <span class="w-num-row">
-              <span class="w-num">{{ pctNumber(wv) }}<span class="w-unit">%</span></span>
+              <span class="w-num">{{ pctNumber(wv) }}<span class="w-unit">%</span><span v-if="pool.snapshot.platform === 'clash' && pool.snapshot.account_hint" class="w-sub">{{ pool.snapshot.account_hint }}</span></span>
               <!-- 5 小时卡片内展示与周额度的换算估算（仅真实采集且样本足够时；悬停看采样依据与周期波动） -->
               <span
                 v-if="wv.window.kind === 'short' && pool.ratio_estimate"
@@ -105,7 +106,7 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
                 <span v-if="wv.eval.temp_boost" class="fact boost">临时加速中</span>
               </template>
               <template v-else>
-                <span class="status muted">缺少重置时间</span>
+                <span class="status muted">{{ wv.window.resets_at ? resetText(wv, now) : '缺少重置时间' }}</span>
               </template>
             </span>
           </button>

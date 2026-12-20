@@ -15,6 +15,7 @@ import {
   normalizeChartMode,
   pickMarkers,
   planAt,
+  plannerWindowStart,
   placeTip,
   pointAt,
   progressAt,
@@ -531,4 +532,15 @@ test('summarizeByDay：当日重置后期末高于期初，消耗只累计下降
   const s = [sample(at(20, 1, 0), 10), sample(at(20, 1, 5), 100), sample(at(20, 2, 0), 90), sample(at(20, 2, 30), 92)];
   const [row] = summarizeByDay(s, 1800);
   assert.deepEqual({ start: row.startRemaining, end: row.endRemaining, consumed: row.consumed, recovered: row.recovered, gaps: row.gaps }, { start: 10, end: 92, consumed: 10, recovered: true, gaps: 1 });
+});
+
+test('plannerWindowStart：有窗口时长按重置时间反推，无时长时退回最早采样', () => {
+  const samples = [{ captured_at: WS + 3600 }, { captured_at: WS + 7200 }];
+  assert.equal(plannerWindowStart(RE, 300, samples), RE - 300 * 60);
+  // 机场套餐：没有 window_minutes，用最早采样作为时间域起点
+  assert.equal(plannerWindowStart(RE, null, samples), WS + 3600);
+  assert.equal(plannerWindowStart(RE, undefined, []), null);
+  assert.equal(plannerWindowStart(null, 300, samples), null);
+  // 采样时间晚于重置时间（异常数据）时不画
+  assert.equal(plannerWindowStart(WS, null, samples), null);
 });

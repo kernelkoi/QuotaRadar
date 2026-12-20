@@ -15,7 +15,11 @@ export type BarTone = StatusTone | 'muted' | 'info';
 
 /** 数据来源短标签：真实采集 / 手动输入 / 模拟数据 */
 export function sourceShortOf(source: string): string {
-  return source === 'codex-app-server' || source === 'agy-cli' ? '真实采集' : source === 'manual' ? '手动输入' : '模拟数据';
+  return source === 'codex-app-server' || source === 'agy-cli' || source === 'clash-profile'
+    ? '真实采集'
+    : source === 'manual'
+      ? '手动输入'
+      : '模拟数据';
 }
 
 export function sourceShort(pool: PoolView): string {

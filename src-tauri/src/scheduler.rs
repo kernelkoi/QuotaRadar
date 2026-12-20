@@ -68,6 +68,32 @@ async fn run_integrity_check(app: &AppHandle, state: &Arc<AppState>, startup: bo
 /// 轻量后台调度：按设置的间隔执行额度采集与情报采集，并在有新情报/异常时发系统通知。
 /// 窗口隐藏到托盘后仍继续运行。
 pub fn spawn(app: AppHandle, state: Arc<AppState>) {
+    // 本机代理端口流量采样：固定 2 秒一次，尽量在短连接关闭前记录到域名归属；
+    // 关闭时每 30 秒检查一次设置，打开后自动开始。
+    {
+        let st = Arc::clone(&state);
+        let poll_secs = crate::traffic::TRAFFIC_POLL_SECS;
+        tauri::async_runtime::spawn(async move {
+            let mut last_err: Option<String> = None;
+            loop {
+                let settings = st.settings();
+                if settings.traffic_enabled {
+                    match st.sample_traffic().await {
+                        Ok(()) => last_err = None,
+                        Err(e) => {
+                            if last_err.as_deref() != Some(e.as_str()) {
+                                crate::log::warning!("流量采样失败：{e}");
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                let secs = if settings.traffic_enabled { poll_secs } else { 30 };
+                tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            }
+        });
+    }
+
     tauri::async_runtime::spawn(async move {
         // 先确认库是完好的，再开始写入
         run_integrity_check(&app, &state, true).await;

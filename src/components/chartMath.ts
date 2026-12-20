@@ -165,6 +165,22 @@ export function recentDomain(firstSampleTs: number | null, windowStart: number, 
   return { a: Math.max(windowStart, a - pad), b };
 }
 
+/**
+ * 规划图时间域起点：有窗口时长时用 resetsAt - 时长；
+ * 没有窗口时长（如机场套餐按到期时间展示）时用最早采样时间，仅画实际剩余曲线。
+ */
+export function plannerWindowStart(
+  resetsAt: number | null | undefined,
+  windowMinutes: number | null | undefined,
+  samples: { captured_at: number }[]
+): number | null {
+  if (!resetsAt) return null;
+  if (windowMinutes) return resetsAt - windowMinutes * 60;
+  if (!samples.length) return null;
+  const first = Math.min(...samples.map((s) => s.captured_at));
+  return first < resetsAt ? first : null;
+}
+
 /** 按数据范围自适应 Y 轴：至少 8 个百分点跨度，两侧留 padRatio 边距，并夹在 0–100 */
 export function fitYRange(vals: number[], padRatio: number): YRange {
   if (!vals.length) return { min: 0, max: 100 };

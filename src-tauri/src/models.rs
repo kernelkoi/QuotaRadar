@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 
 pub const PLATFORM_CODEX: &str = "codex";
 pub const PLATFORM_AGY: &str = "agy";
+/// 机场订阅额度（读取 Clash Verge 的 profiles.yaml，只读、无凭证）
+pub const PLATFORM_CLASH: &str = "clash";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuotaWindow {
@@ -136,6 +138,14 @@ pub struct Settings {
     pub tokenusage_enabled: bool,
     /// 登录 Windows 后在后台启动（驻留托盘）并开始采集
     pub autostart: bool,
+    /// 是否采集机场订阅额度（读 Clash Verge profiles.yaml，只读）
+    pub clash_quota_enabled: bool,
+    /// Clash Verge 配置目录；空字符串表示自动探测 %APPDATA% 下的默认目录
+    pub clash_config_dir: String,
+    /// 是否采集本机代理端口流量（读 mihomo external-controller，只读）
+    pub traffic_enabled: bool,
+    /// 流量历史保留天数
+    pub traffic_retention_days: u32,
     pub plans: BTreeMap<String, PlanConfig>,
 }
 
@@ -151,6 +161,10 @@ impl Default for Settings {
             agy_manual: AgyManual::default(),
             tokenusage_enabled: true,
             autostart: false,
+            clash_quota_enabled: true,
+            clash_config_dir: String::new(),
+            traffic_enabled: true,
+            traffic_retention_days: 30,
             plans: BTreeMap::new(),
         }
     }

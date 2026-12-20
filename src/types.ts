@@ -233,6 +233,12 @@ export interface Settings {
   tokenusage_enabled: boolean;
   /** 登录 Windows 后在后台启动（驻留托盘）并开始采集 */
   autostart: boolean;
+  /** 机场订阅额度（读 Clash Verge profiles.yaml，只读） */
+  clash_quota_enabled: boolean;
+  clash_config_dir: string;
+  /** 本机代理端口流量（读 mihomo external-controller，只读） */
+  traffic_enabled: boolean;
+  traffic_retention_days: number;
   plans: Record<string, PlanConfig>;
 }
 
@@ -265,6 +271,8 @@ export interface MultiSeries {
   samples: PlannerSample[];
   windowStart: number | null;
   resetsAt: number | null;
+  /** 窗口时长（分钟）；显式 null 表示没有窗口时长（如机场套餐），不开放「近 N 天」 */
+  windowMinutes?: number | null;
   reserve: number;
   /** 「近 N 天」视图的数据（未加载时为 null 或缺省）：跨周期采样、各周期计划曲线与回看起点 */
   history?: PlannerSample[] | null;
@@ -308,4 +316,73 @@ export interface PlannerView {
   events: EventItem[];
   anchor: PlanAnchor | null;
   card_deadline: number | null;
+}
+
+/** 7897 流量：每分钟总量点 */
+export interface TrafficPoint {
+  ts: number;
+  up: number;
+  down: number;
+}
+
+export interface TrafficHost {
+  host: string;
+  up: number;
+  down: number;
+}
+
+export interface TrafficOverview {
+  enabled: boolean;
+  now: number;
+  last_poll_at: number | null;
+  last_ok_at: number | null;
+  error: string | null;
+  today_up: number;
+  today_down: number;
+  week_up: number;
+  week_down: number;
+  /** 已归属到具体域名的字节数（短连接可能未归属） */
+  attributed_today_up: number;
+  attributed_today_down: number;
+  attributed_week_up: number;
+  attributed_week_down: number;
+  /** 实际采样间隔（秒） */
+  poll_seconds: number;
+  rate_up: number;
+  rate_down: number;
+  minutes: TrafficPoint[];
+  hosts_today: TrafficHost[];
+  hosts_week: TrafficHost[];
+}
+
+export interface TrafficConn {
+  host: string;
+  network: string;
+  rule: string;
+  chain: string;
+  up: number;
+  down: number;
+}
+
+export interface QuotaDailyPoint {
+  date: string;
+  up: number;
+  down: number;
+}
+
+/** 机场套餐每日额度历史（来自 QuotaPilot 已同步的机场面板每日明细，只读导入） */
+export interface QuotaDailyView {
+  available: boolean;
+  source: string;
+  error: string | null;
+  plan_name: string;
+  cycle_start: string;
+  cycle_end: string;
+  today: string;
+  total_bytes: number;
+  used_bytes: number;
+  earliest_date: string | null;
+  latest_date: string | null;
+  days: QuotaDailyPoint[];
+  note: string;
 }

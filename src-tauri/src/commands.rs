@@ -57,6 +57,26 @@ pub fn mark_intel_read(state: State<'_, Arc<AppState>>, uid: Option<String>, pla
 }
 
 #[tauri::command(async)]
+pub fn get_traffic_overview(state: State<'_, Arc<AppState>>) -> crate::traffic::TrafficOverview {
+    state.traffic_overview()
+}
+
+#[tauri::command]
+pub async fn get_traffic_connections(state: State<'_, Arc<AppState>>) -> Result<Vec<crate::traffic::TrafficConn>, String> {
+    state.traffic_connections().await
+}
+
+/// 机场套餐每日额度历史：优先直连机场面板拉取每日明细，失败时回退 QuotaPilot 本地数据或本机缓存。
+#[tauri::command]
+pub async fn get_quota_daily(
+    state: State<'_, Arc<AppState>>,
+) -> Result<crate::quota_history::QuotaDailyView, String> {
+    let app = state.inner().clone();
+    let error = crate::quota_history::sync_quota_history(&app.store).await.err();
+    Ok(crate::quota_history::build_quota_daily(&app.store, error))
+}
+
+#[tauri::command(async)]
 pub fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
     state.settings()
 }
@@ -83,6 +103,8 @@ pub async fn save_settings(app: AppHandle, state: State<'_, Arc<AppState>>, mut 
             || prev.agy_mode != saved.agy_mode
             || prev.agy_manual != saved.agy_manual
             || prev.refresh_provider_minutes != saved.refresh_provider_minutes
+            || prev.clash_quota_enabled != saved.clash_quota_enabled
+            || prev.clash_config_dir != saved.clash_config_dir
         {
             rt.force_provider_cycle = true;
         }

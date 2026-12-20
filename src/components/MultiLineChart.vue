@@ -53,7 +53,11 @@ const daysMode = computed(() => props.mode === 'days');
 const sources = computed(() =>
   props.series.map((s) => ({
     ...s,
-    minutes: s.windowStart !== null && s.resetsAt !== null ? (s.resetsAt - s.windowStart) / 60 : null,
+    minutes: s.windowMinutes !== undefined
+      ? s.windowMinutes
+      : s.windowStart !== null && s.resetsAt !== null
+        ? (s.resetsAt - s.windowStart) / 60
+        : null,
     allSamples: sortByCaptured(daysMode.value ? s.history ?? [] : s.samples),
     allCurves: (daysMode.value ? s.historyCurves ?? [] : s.curve.length ? [s.curve] : []).map(sortByTs),
   }))

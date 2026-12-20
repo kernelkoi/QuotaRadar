@@ -176,7 +176,7 @@ export function intelCredibilityLabel(c: string): string {
 }
 
 export function platformLabel(p: string): string {
-  return p === 'codex' ? 'Codex' : p === 'agy' ? 'Antigravity' : p;
+  return p === 'codex' ? 'Codex' : p === 'agy' ? 'Antigravity' : p === 'clash' ? '机场额度' : p;
 }
 
 export function toLocalInput(ts: number | null | undefined): string {

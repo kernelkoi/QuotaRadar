@@ -22,6 +22,8 @@ auto-launch = "0.6"
 windows-registry = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 读取 Clash Verge 的 profiles.yaml / config.yaml（只读解析，不修改文件）
+serde_yaml_ng = "0.10"
 rusqlite = { version = "0.44", features = ["bundled"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process"] }

@@ -1,5 +1,15 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { Dashboard, HistoryView, IntelItem, PlanAnchor, PlannerView, Settings } from './types';
+import type {
+  Dashboard,
+  HistoryView,
+  IntelItem,
+  PlanAnchor,
+  PlannerView,
+  QuotaDailyView,
+  Settings,
+  TrafficConn,
+  TrafficOverview,
+} from './types';
 
 export const api = {
   dashboard: () => invoke<Dashboard>('get_dashboard'),
@@ -23,4 +33,10 @@ export const api = {
   saveSettings: (settings: Settings) => invoke<Settings>('save_settings', { settings }),
   setTheme: (theme: string) => invoke<Settings>('set_theme', { theme }),
   openExternal: (url: string) => invoke<void>('open_external', { url }),
+  /** 本机代理流量总览（今日/近 7 天/近 24 小时/域名排行） */
+  trafficOverview: () => invoke<TrafficOverview>('get_traffic_overview'),
+  /** 实时连接（打开流量页时按需拉取） */
+  trafficConnections: () => invoke<TrafficConn[]>('get_traffic_connections'),
+  /** 机场套餐每日额度历史（开通至今） */
+  quotaDaily: () => invoke<QuotaDailyView>('get_quota_daily'),
 };

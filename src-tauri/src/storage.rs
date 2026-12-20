@@ -138,7 +138,28 @@ impl Store {
                id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL, pool_id TEXT NOT NULL, kind TEXT NOT NULL,
                window_kind TEXT, detected_at INTEGER NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL, data TEXT
              );
-             CREATE INDEX IF NOT EXISTS idx_events_detected ON events(detected_at DESC);",
+             CREATE INDEX IF NOT EXISTS idx_events_detected ON events(detected_at DESC);
+             CREATE TABLE IF NOT EXISTS traffic_minute(
+               minute INTEGER PRIMARY KEY,
+               up INTEGER NOT NULL,
+               down INTEGER NOT NULL,
+               samples INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS traffic_host_minute(
+               minute INTEGER NOT NULL,
+               host TEXT NOT NULL,
+               up INTEGER NOT NULL,
+               down INTEGER NOT NULL,
+               PRIMARY KEY(minute, host)
+             );
+             CREATE INDEX IF NOT EXISTS idx_traffic_host_minute ON traffic_host_minute(minute);
+             CREATE TABLE IF NOT EXISTS quota_daily(
+               stat_date TEXT PRIMARY KEY,
+               up INTEGER NOT NULL,
+               down INTEGER NOT NULL,
+               source TEXT NOT NULL,
+               updated_at INTEGER NOT NULL
+             );",
         )?;
         Ok(())
     }
@@ -293,6 +314,138 @@ impl Store {
     pub fn prune_events(&self, before: i64) {
         let c = self.conn.lock().unwrap();
         log_db_err("prune_events", c.execute("DELETE FROM events WHERE detected_at<?1", params![before]));
+    }
+
+    /// 累加某一分钟的代理流量（来源 mihomo /traffic 的累计差值）。
+    pub fn add_traffic_minute(&self, minute: i64, up: i64, down: i64) {
+        if up <= 0 && down <= 0 {
+            return;
+        }
+        let c = self.conn.lock().unwrap();
+        log_db_err(
+            "add_traffic_minute",
+            c.execute(
+                "INSERT INTO traffic_minute(minute,up,down,samples) VALUES(?1,?2,?3,1)
+                 ON CONFLICT(minute) DO UPDATE SET up=up+excluded.up, down=down+excluded.down, samples=samples+1",
+                params![minute, up, down],
+            ),
+        );
+    }
+
+    /// 累加某一分钟某个域名的流量（来源 /connections 的连接字节增量，可见样本口径）。
+    pub fn add_traffic_host_minute(&self, minute: i64, host: &str, up: i64, down: i64) {
+        if up <= 0 && down <= 0 {
+            return;
+        }
+        let c = self.conn.lock().unwrap();
+        log_db_err(
+            "add_traffic_host_minute",
+            c.execute(
+                "INSERT INTO traffic_host_minute(minute,host,up,down) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(minute,host) DO UPDATE SET up=up+excluded.up, down=down+excluded.down",
+                params![minute, host, up, down],
+            ),
+        );
+    }
+
+    /// 某时间点之后的每分钟总量，按分钟升序。
+    pub fn traffic_minutes(&self, since: i64) -> Vec<(i64, i64, i64)> {
+        let c = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = c.prepare("SELECT minute,up,down FROM traffic_minute WHERE minute>=?1 ORDER BY minute ASC") {
+            if let Ok(rows) = stmt.query_map(params![since], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+                out = rows.flatten().collect();
+            }
+        }
+        out
+    }
+
+    /// 某时间点之后的 (上行,下行) 合计。
+    pub fn traffic_sums(&self, since: i64) -> (i64, i64) {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_minute WHERE minute>=?1",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0))
+    }
+
+    /// 某时间点之后按域名汇总，按总字节倒序。
+    pub fn traffic_host_sums(&self, since: i64, limit: i64) -> Vec<(String, i64, i64)> {
+        let c = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = c.prepare(
+            "SELECT host, COALESCE(SUM(up),0), COALESCE(SUM(down),0)
+             FROM traffic_host_minute WHERE minute>=?1
+             GROUP BY host ORDER BY (SUM(up)+SUM(down)) DESC LIMIT ?2",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![since, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+                out = rows.flatten().collect();
+            }
+        }
+        out
+    }
+
+    /// 某时间点之后所有已归属域名的 (上行, 下行) 合计，用于计算归属覆盖率。
+    pub fn traffic_host_totals(&self, since: i64) -> (i64, i64) {
+        let c = self.conn.lock().unwrap();
+        c.query_row(
+            "SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_host_minute WHERE minute>=?1",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or((0, 0))
+    }
+
+    /// 写入机场面板的每日明细（按 stat_date 覆盖），返回写入行数。
+    pub fn upsert_quota_daily(&self, rows: &[(String, i64, i64)], source: &str, now: i64) -> usize {
+        let mut c = self.conn.lock().unwrap();
+        let tx = match c.transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                crate::log::warning!("SQLite upsert_quota_daily 事务失败：{e}");
+                return 0;
+            }
+        };
+        let mut n = 0usize;
+        for (date, up, down) in rows {
+            let r = tx.execute(
+                "INSERT INTO quota_daily(stat_date,up,down,source,updated_at) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(stat_date) DO UPDATE SET
+                   up=excluded.up, down=excluded.down, source=excluded.source, updated_at=excluded.updated_at",
+                params![date, up, down, source, now],
+            );
+            if r.is_ok() {
+                n += 1;
+            }
+        }
+        if let Err(e) = tx.commit() {
+            crate::log::warning!("SQLite upsert_quota_daily 提交失败：{e}");
+            return 0;
+        }
+        n
+    }
+
+    /// 全部每日明细，按日期升序。
+    pub fn quota_daily_all(&self) -> Vec<(String, i64, i64)> {
+        let c = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = c.prepare("SELECT stat_date,up,down FROM quota_daily ORDER BY stat_date ASC") {
+            if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+                out = rows.flatten().collect();
+            }
+        }
+        out
+    }
+
+    pub fn prune_traffic(&self, before_minute: i64) {
+        let c = self.conn.lock().unwrap();
+        log_db_err("prune_traffic", c.execute("DELETE FROM traffic_minute WHERE minute<?1", params![before_minute]));
+        log_db_err(
+            "prune_traffic_host",
+            c.execute("DELETE FROM traffic_host_minute WHERE minute<?1", params![before_minute]),
+        );
     }
 
     /// 完整性检查：校验页级结构（无效页号、游离页等），不比对索引与表内容。

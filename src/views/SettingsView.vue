@@ -152,6 +152,8 @@ function sanitizeForSave(): Settings {
   const s = clone(local);
   s.refresh_provider_minutes = clamp(Math.round(Number(s.refresh_provider_minutes) || 5), 1, 240);
   s.refresh_intel_minutes = clamp(Math.round(Number(s.refresh_intel_minutes) || 5), 5, 240);
+  s.traffic_retention_days = clamp(Math.round(Number(s.traffic_retention_days) || 30), 1, 365);
+  s.clash_config_dir = String(s.clash_config_dir ?? '').trim();
   s.agy_manual.short_remaining_percent = numOrNull(s.agy_manual.short_remaining_percent);
   s.agy_manual.weekly_remaining_percent = numOrNull(s.agy_manual.weekly_remaining_percent);
   s.agy_manual.short_window_minutes = clamp(Math.round(numOrNull(s.agy_manual.short_window_minutes) ?? 300), 1, 43200);
@@ -401,6 +403,46 @@ function providerDot(s: string) {
                 最近检查：{{ fmtShortDateTime(dashboard.runtime.intel_last_poll_at) }}
                 <template v-if="dashboard.runtime.intel_error"> · <span class="bad-text">{{ dashboard.runtime.intel_error }}</span></template>
               </span>
+            </div>
+          </section>
+
+          <!-- 机场额度与 7897 流量 -->
+          <section class="settings-section">
+            <div class="section-head">
+              <span class="section-title">机场额度与 7897 流量</span>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">机场订阅额度</div>
+                <div class="row-desc">只读解析 Clash Verge 的 profiles.yaml，取当前订阅的已用 / 总额 / 到期，不读取任何账号凭证。</div>
+              </div>
+              <button class="switch" :class="{ on: local.clash_quota_enabled }" role="switch" :aria-checked="local.clash_quota_enabled" aria-label="启用机场订阅额度采集" @click="local.clash_quota_enabled = !local.clash_quota_enabled"></button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">Clash 配置目录</div>
+                <div class="row-desc">留空自动使用 %APPDATA%\io.github.clash-verge-rev.clash-verge-rev。</div>
+              </div>
+              <div class="inline-control">
+                <input class="input" type="text" aria-label="Clash 配置目录" placeholder="自动探测" v-model="local.clash_config_dir" />
+              </div>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">本机代理流量监控</div>
+                <div class="row-desc">只读访问本机 mihomo external-controller，记录所有经过代理端口的流量与域名归属（含直连）；不会修改任何代理配置。</div>
+              </div>
+              <button class="switch" :class="{ on: local.traffic_enabled }" role="switch" :aria-checked="local.traffic_enabled" aria-label="启用本机代理流量监控" @click="local.traffic_enabled = !local.traffic_enabled"></button>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="row-label">流量历史保留</div>
+                <div class="row-desc">超期自动清理，数据仅保留在本机。</div>
+              </div>
+              <div class="inline-control">
+                <input class="input num" type="number" min="1" max="365" aria-label="流量历史保留天数" v-model.number="local.traffic_retention_days" />
+                <span class="unit">天</span>
+              </div>
             </div>
           </section>
         </template>

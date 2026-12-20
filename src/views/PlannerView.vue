@@ -17,7 +17,7 @@ import {
   fmtDateWithWeekday,
 } from '../format';
 import { isShortWindow, sourceShort, sourceShortOf, sourceToneOf, statusTone } from '../present';
-import { daysModeLabel, gapThresholdSec, normalizeChartMode, sortByCaptured, summarizeByDay } from '../components/chartMath';
+import { daysModeLabel, gapThresholdSec, normalizeChartMode, plannerWindowStart, sortByCaptured, summarizeByDay } from '../components/chartMath';
 import type { ChartMode } from '../components/chartMath';
 
 const props = defineProps<{
@@ -177,8 +177,8 @@ function findPool(id: string) {
 }
 
 function windowStartOf(v: PlannerView | null | undefined): number | null {
-  if (!v || !v.window.resets_at || !v.window.window_minutes) return null;
-  return v.window.resets_at - v.window.window_minutes * 60;
+  if (!v) return null;
+  return plannerWindowStart(v.window.resets_at, v.window.window_minutes, v.samples);
 }
 
 function pctOf(v: PlannerView | null | undefined): string {
@@ -359,6 +359,7 @@ const allSeries = computed<MultiSeries[]>(() => {
       samples: v.samples,
       windowStart: windowStartOf(v),
       resetsAt: v.window.resets_at,
+      windowMinutes: v.window.window_minutes,
       reserve: v.plan.reserve_percent,
       history: h?.samples ?? null,
       historyCurves: h?.curves ?? null,
@@ -386,11 +387,7 @@ const chartScope = computed(() => {
   return chartMode.value === 'days' ? daysModeLabel(minutes) : `当前周期：${view.value?.window.label ?? windowKindLabel.value}`;
 });
 
-const windowStart = computed(() => {
-  const v = view.value;
-  if (!v || !v.window.resets_at || !v.window.window_minutes) return null;
-  return v.window.resets_at - v.window.window_minutes * 60;
-});
+const windowStart = computed(() => windowStartOf(view.value));
 
 const modeLabel = computed(() => (view.value?.plan.mode === 'uniform' ? '均匀消耗' : '前置消耗'));
 const shareSum = computed(() => (view.value ? view.value.plan.phases.reduce((a, b) => a + b.share_percent, 0) : 0));
@@ -566,6 +563,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             :now="now"
             :window-start="windowStart"
             :resets-at="view.window.resets_at"
+            :window-minutes="view.window.window_minutes"
             :reserve="view.plan.reserve_percent"
             :threshold="view.plan.deviation_threshold_percent"
             :mode="chartMode"

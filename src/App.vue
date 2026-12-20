@@ -11,9 +11,10 @@ import OverviewView from './views/OverviewView.vue';
 import PoolDetailView from './views/PoolDetailView.vue';
 import PlannerView from './views/PlannerView.vue';
 import IntelView from './views/IntelView.vue';
+import TrafficView from './views/TrafficView.vue';
 import SettingsView from './views/SettingsView.vue';
 
-type Tab = 'overview' | 'planner' | 'intel' | 'settings';
+type Tab = 'overview' | 'planner' | 'intel' | 'traffic' | 'settings';
 type SettingsSection = 'collect' | 'plans' | 'notify';
 interface DetailTarget {
   poolId: string;
@@ -34,7 +35,7 @@ const contentEl = ref<HTMLElement | null>(null);
 let unlisten: (() => void) | null = null;
 let tickTimer: number | undefined;
 
-const titles: Record<Tab, string> = { overview: '总览', planner: '额度规划', intel: '重置情报', settings: '设置' };
+const titles: Record<Tab, string> = { overview: '总览', planner: '额度规划', intel: '重置情报', traffic: '流量', settings: '设置' };
 
 let loadInFlight = false;
 let loadPending = false;
@@ -333,6 +334,10 @@ function onIntelRead(payload: IntelReadPayload) {
           <span class="nav-label">重置情报</span>
           <span v-if="unread > 0" class="nav-count">{{ unread > 99 ? '99+' : unread }}</span>
         </button>
+        <button class="nav-item" :class="{ active: tab === 'traffic' }" title="流量" aria-label="流量" @click="go('traffic')">
+          <Icon name="traffic" :size="18" />
+          <span class="nav-label">流量</span>
+        </button>
         <div class="nav-group">
           <button
             class="nav-item"
@@ -467,6 +472,7 @@ function onIntelRead(payload: IntelReadPayload) {
           <OverviewView v-else-if="tab === 'overview'" :dashboard="dashboard" :now="now" @refresh="refresh" @go="go" @detail="openDetail" @read="onIntelRead" />
           <PlannerView v-else-if="tab === 'planner'" :dashboard="dashboard" :now="now" :focus="plannerFocus" />
           <IntelView v-else-if="tab === 'intel'" :dashboard="dashboard" :now="now" @refresh="refresh" @read="onIntelRead" />
+          <TrafficView v-else-if="tab === 'traffic'" :now="now" />
           <SettingsView v-else-if="tab === 'settings'" v-model:section="settingsSection" :dashboard="dashboard" :now="now" @refresh="refresh" />
         </template>
       </div>

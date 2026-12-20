@@ -1,6 +1,7 @@
 use crate::models::{PoolSnapshot, Settings};
 
 pub mod agy;
+pub mod clash_quota;
 pub mod codex;
 
 #[derive(Clone, Debug)]
@@ -42,6 +43,11 @@ pub async fn collect_codex(enabled: bool) -> CollectResult {
             message: Some(e),
         },
     }
+}
+
+/// 机场订阅额度：只读解析 Clash Verge profiles.yaml，不读取凭证。
+pub fn collect_clash(settings: &Settings, now: i64) -> CollectResult {
+    clash_quota::collect(settings, now)
 }
 
 pub async fn collect_agy(settings: &Settings, now: i64) -> CollectResult {

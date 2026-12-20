@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed } from 'vue';
-import type { Dashboard, IntelReadPayload, PoolView, WindowView } from '../types';
+import { computed, onMounted, ref, watch } from 'vue';
+import type { Dashboard, IntelReadPayload, PlannerSample, PoolView, QuotaDailyView, WindowView } from '../types';
 import ProgressBar from '../components/ProgressBar.vue';
 import Icon from '../components/Icon.vue';
 import IntelAlert from '../components/IntelAlert.vue';
+import QuotaTrendChart from '../components/QuotaTrendChart.vue';
+import QuotaDailyChart from '../components/QuotaDailyChart.vue';
+import { api } from '../api';
+import { gapThresholdSec } from '../components/chartMath';
 import { fmtDateTime, fmtShortDateTime, fmtDuration, fmtRelative, fmtPct, statusLabel, statusHint } from '../format';
 import { barPlan, barReserve, barTone, deviationText, isShortWindow, pctNumber, ratioBasisText, ratioMainText, statusTone } from '../present';
 
@@ -94,6 +98,72 @@ const phaseSummary = computed(() => {
 const hasBothWindows = computed(
   () => props.pool.snapshot.windows.some((w) => w.kind === 'short') && props.pool.snapshot.windows.some((w) => w.kind === 'weekly')
 );
+
+// ---- 额度趋势：本地采样（get_history 已按池/窗口返回，详情页按需拉取） ----
+const trendSamples = ref<PlannerSample[]>([]);
+const trendLoading = ref(false);
+const trendError = ref('');
+let trendSeq = 0;
+
+async function loadTrend() {
+  // 机场套餐用「开通至今」的每日明细，不再展示只有本机零散采样的百分比趋势
+  if (props.pool.snapshot.platform === 'clash') return;
+  const seq = ++trendSeq;
+  trendLoading.value = true;
+  trendError.value = '';
+  try {
+    const h = await api.history(props.pool.snapshot.platform, props.pool.snapshot.pool_id, props.wv.window.kind);
+    if (seq === trendSeq) trendSamples.value = h.samples;
+  } catch (e) {
+    if (seq === trendSeq) {
+      trendSamples.value = [];
+      trendError.value = e instanceof Error ? e.message : String(e);
+    }
+  } finally {
+    if (seq === trendSeq) trendLoading.value = false;
+  }
+}
+
+// ---- 机场套餐每日额度：从 QuotaPilot 已同步的机场面板每日明细只读导入 ----
+const quotaDaily = ref<QuotaDailyView | null>(null);
+const quotaDailyLoading = ref(false);
+const quotaDailyError = ref('');
+
+async function loadQuotaDaily() {
+  if (props.pool.snapshot.platform !== 'clash') return;
+  quotaDailyLoading.value = true;
+  quotaDailyError.value = '';
+  try {
+    quotaDaily.value = await api.quotaDaily();
+  } catch (e) {
+    quotaDaily.value = null;
+    quotaDailyError.value = e instanceof Error ? e.message : String(e);
+  } finally {
+    quotaDailyLoading.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadTrend();
+  void loadQuotaDaily();
+});
+// 采集到新快照（captured_at 变化）或切换了池/窗口时重拉趋势
+watch(
+  () => [props.pool.snapshot.platform, props.pool.snapshot.pool_id, props.wv.window.kind, props.pool.snapshot.captured_at],
+  () => {
+    void loadTrend();
+    void loadQuotaDaily();
+  }
+);
+
+const trendGapSec = computed(() => gapThresholdSec(props.dashboard.settings.refresh_provider_minutes));
+// 机场额度：从「已用 / 总量 GB」文案里取出套餐总量，供趋势提示换算 GB
+const trendTotalGb = computed(() => {
+  if (props.pool.snapshot.platform !== 'clash') return null;
+  const m = /\/\s*([\d.]+)\s*GB/i.exec(props.pool.snapshot.account_hint ?? '');
+  const n = m ? Number(m[1]) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+});
 </script>
 
 <template>
@@ -117,9 +187,9 @@ const hasBothWindows = computed(
           <span v-if="wv.eval.temp_boost" class="sub boost">临时加速消耗已启用</span>
         </template>
         <template v-else>
-          <span class="status muted">缺少重置时间</span>
+          <span class="status muted">{{ wv.window.resets_at ? '按到期时间展示 · 不参与额度规划' : '缺少重置时间' }}</span>
           <span v-if="!wv.window.resets_at" class="sub">满额窗口可能不提供重置时间，暂不计算计划偏差</span>
-          <span v-if="wv.window.resets_at" class="sub">{{ fmtDateTime(wv.window.resets_at) }}</span>
+          <span v-if="wv.window.resets_at" class="sub">到期 {{ fmtDateTime(wv.window.resets_at) }} · 订阅套餐不计算每日预算</span>
         </template>
       </div>
     </div>
@@ -136,8 +206,37 @@ const hasBothWindows = computed(
       <span v-if="barReserve(wv) > 0" class="legend-item"><span class="swatch reserve"></span>应急储备 {{ fmtPct(barReserve(wv), 0) }}</span>
     </div>
 
-    <!-- 额度指标 -->
+    <!-- 额度趋势：机场套餐看开通至今的每日明细；AI 额度看本机采样 -->
     <section class="section">
+      <template v-if="pool.snapshot.platform === 'clash'">
+        <div class="section-head">
+          <span class="section-title">每日额度变化（开通至今）</span>
+          <span class="section-meta">机场面板每日明细 · 悬停查看当天用量</span>
+        </div>
+        <QuotaDailyChart
+          :view="quotaDaily"
+          :loading="quotaDailyLoading"
+          :error="quotaDailyError || quotaDaily?.error || ''"
+        />
+      </template>
+      <template v-else>
+        <div class="section-head">
+          <span class="section-title">额度变化趋势</span>
+          <span class="section-meta">本地采样 · 悬停查看具体额度</span>
+        </div>
+        <QuotaTrendChart
+          :samples="trendSamples"
+          :now="now"
+          :gap-sec="trendGapSec"
+          :total-gb="trendTotalGb"
+          :loading="trendLoading"
+          :error="trendError"
+        />
+      </template>
+    </section>
+
+    <!-- 额度指标 -->
+    <section v-if="wv.eval || wv.window.window_minutes" class="section">
       <div class="section-head">
         <span class="section-title">额度指标</span>
         <span class="section-meta">策略：{{ modeLabel }}</span>
@@ -291,7 +390,7 @@ const hasBothWindows = computed(
     </section>
 
     <div class="foot-link">
-      <button class="link-btn plain" @click="emit('planner', { poolId: pool.snapshot.pool_id, windowKind: wv.window.kind })">
+      <button v-if="wv.eval || wv.window.window_minutes" class="link-btn plain" @click="emit('planner', { poolId: pool.snapshot.pool_id, windowKind: wv.window.kind })">
         查看规划曲线
         <Icon name="arrow-right" :size="14" :stroke="1.9" />
       </button>

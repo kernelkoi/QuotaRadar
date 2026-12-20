@@ -8,8 +8,10 @@ mod log;
 mod models;
 mod planner;
 mod providers;
+mod quota_history;
 mod scheduler;
 mod storage;
+mod traffic;
 
 use engine::AppState;
 use std::sync::Arc;
@@ -173,6 +175,9 @@ pub fn run() {
             commands::save_settings,
             commands::set_theme,
             commands::open_external,
+            commands::get_traffic_overview,
+            commands::get_traffic_connections,
+            commands::get_quota_daily,
         ])
         .run(tauri::generate_context!())
         .expect("启动 QuotaRadar 失败");
