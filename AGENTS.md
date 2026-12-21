@@ -14,7 +14,7 @@ QuotaRadar 是本地优先的 AI 额度管理与重置情报 Demo：Tauri 2（Ru
 | planner | `src-tauri/src/planner.rs` | 纯函数：周期进度、前置/均匀曲线、计划剩余、状态判定、每日预算、消耗速度/ETA。修改必须同步单元测试 |
 | events | `src-tauri/src/events.rs` | 历史快照对比与异常分类；恢复类异常需二次采样确认（pending 存于 kv 表） |
 | intelligence | `src-tauri/src/intelligence/` | 每个数据源一个文件（`tokenusage.rs`）；按平台返回 `SourceResult`（成功带 `Vec<IntelItem>`、失败带错误信息，一个平台失败不影响其他平台），保留来源与可信度 |
-| storage | `src-tauri/src/storage.rs` | SQLite 表：`kv`、`samples`、`pool_state`、`intel`、`events`。schema 变更要兼容旧库（`CREATE TABLE IF NOT EXISTS` + 迁移）；`quick_check` 做完整性检查 |
+| storage | `src-tauri/src/storage.rs` | SQLite 表：`kv`、`samples`、`pool_state`、`intel`、`events`、`traffic_minute`、`traffic_host_hour`、`quota_daily`。库文件位于 **LocalAppData**（启动时若本地不存在则从旧 Roaming 位置迁移，`prepare_db_path`）；退出时 `wal_checkpoint(TRUNCATE)` 合并 WAL；`quick_check` 做完整性检查，未通过时自动重建流量表并 `REINDEX` 自愈（`repair_traffic_tables`）。schema 变更要兼容旧库（`CREATE TABLE IF NOT EXISTS` + 迁移）。**不要每次启动无条件删除 `<db>-shm`**：强杀后旧进程可能仍映射着它，删了重建会让新旧映射分叉写坏索引；仅在打开失败时兜底删除重试（`remove_stale_shm`） |
 | scheduler | `src-tauri/src/scheduler.rs` | 后台循环：按设置间隔采集额度/情报、pending 二次采样（15s）、新情报与异常的系统通知。启动时及之后每 6 小时做一次数据库完整性检查，未通过时写日志、界面提示并发一次通知。窗口隐藏到托盘后继续运行 |
 | engine | `src-tauri/src/engine.rs` | `AppState`（设置、运行时状态、cycle 锁）、采集/情报周期、`Dashboard` / `PlannerView` / `HistoryView`（规划图「近 N 天」跨周期回看，采样按 `planner::group_by_cycle` 分周期）组装。采集连续失败按平台退避（2/4/8 倍间隔，上限取 30 分钟与一个采集间隔中的较大者，手动刷新不受限）；保存设置后的即时采集通过 `force_*_cycle` 标记交给调度器执行，不另起任务 |
 | autostart | `src-tauri/src/autostart.rs` | 开机自启：用 `auto-launch` 只登记当前用户的 `HKCU\…\Run` 项（命令为程序路径 + `--autostart`，登录启动时窗口保持隐藏、只在托盘运行）。以设置 `autostart` 为准：`save_settings` 改动时先同步系统、成功才落库；启动时 `sync` 只补缺失或路径失效的登记，不覆盖任务管理器里的禁用。非正式 identifier 的实例自启项另起名称，开发 / 验证实例不会动正式版的登记 |

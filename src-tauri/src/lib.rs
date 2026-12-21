@@ -113,7 +113,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
 pub fn run() {
     // 由开机自启拉起时窗口保持隐藏，只在托盘里运行（见 autostart 模块）
     let at_login = autostart::launched_at_login();
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app);
         }))
@@ -129,7 +129,10 @@ pub fn run() {
             // 先初始化日志，后续启动阶段的失败都能落盘（release 构建没有控制台）
             log::init(&dir.join("quotaradar.log"));
             log::info!("QuotaRadar {} 启动", env!("CARGO_PKG_VERSION"));
-            let db_path = dir.join("quotaradar.db");
+            // 数据库放到 LocalAppData（不属于漫游/同步目录），避免同步/备份/漫游工具在写入时触碰库文件导致损坏；
+            // 首次运行时从旧的 Roaming 位置迁移既有数据。
+            let db_dir = app.path().app_local_data_dir().unwrap_or_else(|_| dir.clone());
+            let db_path = storage::prepare_db_path(&db_dir, &dir);
             let store = match storage::Store::open(&db_path) {
                 Ok(s) => s,
                 Err(e) => {
@@ -178,6 +181,15 @@ pub fn run() {
             commands::get_traffic_overview,
             commands::get_quota_daily,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("启动 QuotaRadar 失败");
+    app.run(|app_handle, event| {
+        // 退出前把 WAL 合并回主库并截断，减少下次异常启动时的恢复风险。
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<std::sync::Arc<AppState>>() {
+                state.store.checkpoint();
+                crate::log::info!("退出前已把 WAL 合并回主库");
+            }
+        }
+    });
 }

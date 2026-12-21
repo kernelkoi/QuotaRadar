@@ -87,10 +87,10 @@ pub struct SampleRow {
 }
 
 /// 删除数据库旁边的 WAL 共享索引（`<db>-shm`）。
-/// -shm 只是 -wal 的页索引缓存，SQLite 可随时从 -wal 重新扫描重建；
-/// 异常关机 / 进程被强杀后残留的 -shm 可能与 -wal 不一致，若被信任会让查询读到错页、
-/// 甚至把主库写坏（2026-12-21 的 pool_state 索引损坏即由此引起）。
-/// 启动时在打开数据库前先删掉它，交给 SQLite 重新构建；返回是否确实删除了文件。
+/// -shm 只是 -wal 的页索引缓存，SQLite 可随时从 -wal 重新扫描重建。
+/// 只在「打开数据库失败」时作为兜底调用（见 `Store::open`）——不要每次启动都无条件删除：
+/// 若上一个进程被强杀后仍在收尾、还映射着旧的 -shm，删掉重建会让新旧两个映射指向不同的
+/// -shm，产生 WAL 索引分叉，反而把索引写坏。返回是否确实删除了文件。
 pub fn remove_stale_shm(db_path: &Path) -> bool {
     let mut shm = db_path.as_os_str().to_os_string();
     shm.push("-shm");
@@ -110,16 +110,80 @@ pub fn remove_stale_shm(db_path: &Path) -> bool {
     }
 }
 
+/// 选择数据库最终存放路径：优先 `local_dir`（LocalAppData，不属于漫游/同步目录），
+/// 首次运行时从旧的 `legacy_dir`（Roaming）迁移既有库及其 -wal/-shm。返回要使用的 db 路径。
+pub fn prepare_db_path(local_dir: &Path, legacy_dir: &Path) -> std::path::PathBuf {
+    let _ = std::fs::create_dir_all(local_dir);
+    let db = local_dir.join("quotaradar.db");
+    let legacy = legacy_dir.join("quotaradar.db");
+    if !db.exists() && legacy.exists() && local_dir != legacy_dir {
+        let mut ok = std::fs::copy(&legacy, &db).is_ok();
+        for suffix in ["-wal", "-shm"] {
+            let mut src = legacy.as_os_str().to_os_string();
+            src.push(suffix);
+            let src = std::path::PathBuf::from(src);
+            if src.exists() {
+                let mut dst = db.as_os_str().to_os_string();
+                dst.push(suffix);
+                ok &= std::fs::copy(&src, std::path::PathBuf::from(dst)).is_ok();
+            }
+        }
+        if ok {
+            crate::log::info!("数据库已从 {} 迁移到 {}", legacy.display(), db.display());
+        } else {
+            crate::log::warning!("数据库迁移未完全成功，将在新位置重新开始（旧库保留在 {}）", legacy.display());
+        }
+    }
+    db
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        remove_stale_shm(path);
-        let conn = Connection::open(path)?;
-        let s = Self { conn: Mutex::new(conn) };
-        s.init()?;
-        Ok(s)
+        let open_once = || -> rusqlite::Result<Self> {
+            let conn = Connection::open(path)?;
+            let s = Self { conn: Mutex::new(conn) };
+            s.init()?;
+            Ok(s)
+        };
+        match open_once() {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                // 打开失败时，才把可能残留、与 -wal 不一致的 -shm 删掉重试一次（见 remove_stale_shm 注释）。
+                if remove_stale_shm(path) {
+                    crate::log::warning!("打开数据库失败（{e}），已删除残留 -shm 后重试");
+                    open_once()
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// 退出前把 WAL 内容合并回主文件并截断，避免遗留过大的 -wal，降低下次异常启动时的恢复风险。
+    pub fn checkpoint(&self) {
+        let c = self.conn.lock().unwrap();
+        if let Err(e) = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+            crate::log::warning!("退出前 WAL checkpoint 失败：{e}");
+        }
+    }
+
+    /// 流量表只是展示用的本机采样数据，损坏时可直接丢弃重建，不影响额度历史 / 情报 / 设置。
+    /// 顺带 REINDEX 重建全部索引，可修复「wrong # of entries in index」一类索引损坏。
+    pub fn repair_traffic_tables(&self) -> rusqlite::Result<()> {
+        let c = self.conn.lock().unwrap();
+        c.execute_batch(
+            "DROP TABLE IF EXISTS traffic_minute;
+             DROP TABLE IF EXISTS traffic_host_hour;
+             CREATE TABLE traffic_minute(minute INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL);
+             CREATE TABLE traffic_host_hour(
+               hour INTEGER NOT NULL, host TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL,
+               PRIMARY KEY(hour,host));
+             CREATE INDEX IF NOT EXISTS idx_traffic_host_hour ON traffic_host_hour(hour);
+             REINDEX;",
+        )
     }
 
     #[cfg(test)]
@@ -1067,5 +1131,44 @@ mod tests {
             assert_eq!(s.traffic_host_sums(0, 10), vec![("a.com".into(), 4, 31)]);
         }
         cleanup();
+    }
+
+    #[test]
+    fn repair_traffic_tables_recreates_empty_tables() {
+        let s = Store::open_memory().unwrap();
+        let base = 3_600 * 100;
+        s.add_traffic_batch(base + 60, 10, 100, &[("a.com".into(), 1, 50)]);
+        assert!(s.traffic_sums(base).0 > 0);
+        s.repair_traffic_tables().unwrap();
+        assert_eq!(s.traffic_sums(0), (0, 0));
+        assert!(s.traffic_host_sums(0, 10).is_empty());
+        // 重建后可继续写入
+        s.add_traffic_batch(base + 120, 3, 4, &[("b.com".into(), 1, 1)]);
+        assert_eq!(s.traffic_sums(0), (3, 4));
+    }
+
+    #[test]
+    fn prepare_db_path_migrates_legacy_roaming_db() {
+        let base = std::env::temp_dir().join(format!("qr-migrate-{}", std::process::id()));
+        let legacy = base.join("legacy");
+        let local = base.join("local");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        {
+            let s = Store::open(&legacy.join("quotaradar.db")).unwrap();
+            s.set_kv("hello", "world");
+        }
+        let chosen = prepare_db_path(&local, &legacy);
+        assert_eq!(chosen, local.join("quotaradar.db"));
+        assert!(chosen.exists(), "应从旧位置迁移出库文件");
+        let s = Store::open(&chosen).unwrap();
+        assert_eq!(s.get_kv("hello").as_deref(), Some("world"));
+        // 已存在 local 库时再次调用不应覆盖
+        let _ = std::fs::remove_file(legacy.join("quotaradar.db"));
+        let again = prepare_db_path(&local, &legacy);
+        assert_eq!(again, chosen);
+        assert!(again.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

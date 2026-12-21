@@ -42,10 +42,28 @@ const INTEGRITY_CHECK_INTERVAL_SECS: i64 = 6 * 3600;
 /// （同一问题每个会话只通知一次）。检查在阻塞线程上执行。
 async fn run_integrity_check(app: &AppHandle, state: &Arc<AppState>, startup: bool) {
     let st = Arc::clone(state);
-    let verdict = match tauri::async_runtime::spawn_blocking(move || st.store.quick_check()).await {
+    let mut verdict = match tauri::async_runtime::spawn_blocking(move || st.store.quick_check()).await {
         Ok(v) => v,
         Err(e) => Err(format!("检查任务异常结束：{e}")),
     };
+    // 未通过时先自愈：流量表是可丢弃的采样数据，直接重建并 REINDEX，再复查一次。
+    // 这样常见的「流量表 / 索引损坏」能在启动或周期检查时自动恢复，不必等人工处理。
+    if verdict.is_err() {
+        let st2 = Arc::clone(state);
+        let healed = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            st2.store.repair_traffic_tables().map_err(|e| e.to_string())?;
+            st2.store.quick_check()
+        })
+        .await;
+        match healed {
+            Ok(Ok(())) => {
+                crate::log::info!("数据库完整性未通过，已自动重建流量表并重建索引后恢复");
+                verdict = Ok(());
+            }
+            Ok(Err(still)) => crate::log::warning!("数据库自愈后仍未通过：{still}"),
+            Err(e) => crate::log::warning!("数据库自愈任务异常结束：{e}"),
+        }
+    }
     let changed = state.set_db_integrity(verdict.clone());
     match &verdict {
         Ok(()) => {
@@ -56,7 +74,7 @@ async fn run_integrity_check(app: &AppHandle, state: &Arc<AppState>, startup: bo
         Err(msg) => {
             crate::log::warning!("数据库完整性检查未通过：{msg}");
             if changed && state.settings().notifications.enabled {
-                notify(app, "QuotaRadar · 数据库完整性检查未通过", "额度历史可能已受损，请查看运行日志并备份 quotaradar.db");
+                notify(app, "QuotaRadar · 数据库完整性检查未通过", "数据库仍存在损坏，请查看运行日志并备份 quotaradar.db");
             }
         }
     }
