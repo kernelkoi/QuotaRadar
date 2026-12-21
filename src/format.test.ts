@@ -95,11 +95,11 @@ test('statusLabel / statusHint 的基础映射保持不变', () => {
   assert.equal(statusLabel('over'), '消耗过快');
   assert.equal(statusHint('fast'), '消耗快于计划，注意控制节奏');
   // 不带 eval 时保留笼统说明
-  assert.equal(statusHint('over'), '已跌破应急储备或预计重置前会击穿储备');
+  assert.equal(statusHint('over'), '预计重置前会耗尽额度');
   assert.equal(statusHint('unknown'), '');
 });
 
-function evalOf(remaining: number, reserve: number, projected: number): PlanEval {
+function evalOf(remaining: number, projected: number): PlanEval {
   return {
     progress: 0.5,
     elapsed_days: 3.5,
@@ -112,7 +112,6 @@ function evalOf(remaining: number, reserve: number, projected: number): PlanEval
     deviation: remaining - 36.825,
     status: 'over',
     today_budget: 7,
-    reserve_percent: reserve,
     threshold: 5,
     projected_reset_remaining: projected,
     window_ended: false,
@@ -126,12 +125,12 @@ function evalOf(remaining: number, reserve: number, projected: number): PlanEval
 }
 
 test('statusHint 对「消耗过快」说明具体是哪条判定触发', () => {
-  // 实际剩余已跌破储备
-  assert.equal(statusHint('over', evalOf(4, 5, 100)), '实际剩余已跌破应急储备');
-  // 储备未破，但按周期平均速度外推会跌破：点明口径，避免与详情页的近期速度口径看起来矛盾
-  const hint = statusHint('over', evalOf(40, 5, 3.2));
-  assert.equal(hint, '按周期平均速度外推，预计重置前会跌破应急储备（预计剩余 3%）');
-  assert.equal(statusHint('over', null), '已跌破应急储备或预计重置前会击穿储备');
+  // 实际剩余已耗尽
+  assert.equal(statusHint('over', evalOf(0, 100)), '剩余额度已耗尽');
+  // 未耗尽但按周期平均速度外推会耗尽：点明口径，避免与详情页的近期速度口径看起来矛盾
+  const hint = statusHint('over', evalOf(40, 0));
+  assert.equal(hint, '按周期平均速度外推，预计重置前会耗尽（预计剩余 0%）');
+  assert.equal(statusHint('over', null), '预计重置前会耗尽额度');
 });
 
 test('日期键与星期文案按本地时间计算', () => {

@@ -10,7 +10,7 @@ import QuotaDailyChart from '../components/QuotaDailyChart.vue';
 import { api } from '../api';
 import { gapThresholdSec } from '../components/chartMath';
 import { fmtDateTime, fmtShortDateTime, fmtDuration, fmtRelative, fmtPct, statusLabel, statusHint } from '../format';
-import { barPlan, barReserve, barTone, deviationText, isShortWindow, pctNumber, ratioBasisText, ratioMainText, statusTone } from '../present';
+import { barPlan, barTone, deviationText, isShortWindow, pctNumber, ratioBasisText, ratioMainText, statusTone } from '../present';
 
 const props = defineProps<{
   pool: PoolView;
@@ -43,10 +43,10 @@ function paceText(w: WindowView): string {
     const beforeReset = w.window.resets_at !== null && p.eta_exhaust_at < w.window.resets_at;
     parts.push(
       `预计耗尽 ${fmtShortDateTime(p.eta_exhaust_at)}` +
-        (beforeReset ? '（早于重置）' : p.exhausted_before_reset ? '（重置前会先触及应急储备）' : '（晚于重置）')
+        (beforeReset ? '（早于重置）' : '（晚于重置）')
     );
   } else if (p.exhausted_before_reset) {
-    parts.push('按当前节奏预计重置前会跌破应急储备');
+    parts.push('按当前节奏预计重置前会耗尽');
   }
   return parts.join(' · ');
 }
@@ -83,7 +83,7 @@ const cardPaceWarning = computed(() => {
   const days = (e.plan_deadline - props.now) / 86400;
   if (days <= 0) return '';
   const base = e.anchor_remaining ?? e.actual_remaining;
-  const required = Math.max(0, base - e.reserve_percent) / days;
+  const required = Math.max(0, base) / days;
   const recent = props.wv.pace.burn_per_day;
   if (recent !== null && required > Math.max(recent * 2, 0.1)) {
     return `按卡规划需约 ${required.toFixed(1)}%/天，明显高于近期速度 ${recent.toFixed(1)}%/天，可能难以用完。`;
@@ -203,13 +203,11 @@ const trendGapSec = computed(() => gapThresholdSec(props.dashboard.settings.refr
     <ProgressBar
       :remaining="wv.window.remaining_percent"
       :plan="barPlan(wv)"
-      :reserve="barReserve(wv)"
       :tone="barTone(wv)"
     />
     <div class="legend">
       <span class="legend-item"><span class="swatch"></span>实际剩余 {{ fmtPct(wv.window.remaining_percent, 0) }}</span>
       <span v-if="wv.eval && !wv.eval.window_ended" class="legend-item"><span class="swatch plan"></span>计划剩余 {{ fmtPct(wv.eval.plan_remaining, 1) }}</span>
-      <span v-if="barReserve(wv) > 0" class="legend-item"><span class="swatch reserve"></span>应急储备 {{ fmtPct(barReserve(wv), 0) }}</span>
     </div>
 
     <!-- 额度趋势：机场套餐看开通至今的每日明细；AI 额度看本机采样 -->
@@ -267,8 +265,7 @@ const trendGapSec = computed(() => gapThresholdSec(props.dashboard.settings.refr
           <span class="k">计划剩余</span>
           <span class="v">
             {{ wv.eval ? fmtPct(wv.eval.plan_remaining, 1) : '—' }}
-            <span v-if="wv.eval">· 含应急储备 {{ fmtPct(wv.eval.reserve_percent, 0) }}</span>
-            <span v-else>· 缺少重置时间</span>
+            <span v-if="!wv.eval">· 缺少重置时间</span>
           </span>
         </div>
         <div class="def-row">
@@ -302,7 +299,7 @@ const trendGapSec = computed(() => gapThresholdSec(props.dashboard.settings.refr
           <span class="k">当前策略</span>
           <span class="v">
             {{ modeLabel }}
-            <span>· 应急储备 {{ fmtPct(wv.plan.reserve_percent, 0) }} · 偏差阈值 ±{{ wv.plan.deviation_threshold_percent }} pp</span>
+            <span>· 偏差阈值 ±{{ wv.plan.deviation_threshold_percent }} pp</span>
             <span v-if="phaseSummary">· {{ phaseSummary }}</span>
             <span v-if="wv.plan.temp_boost">· 临时加速消耗已启用</span>
           </span>

@@ -557,7 +557,6 @@ pub fn sanitize_plan(plan: &mut PlanConfig) {
             ph.share_percent = ph.share_percent / share_sum * 100.0;
         }
     }
-    plan.reserve_percent = plan.reserve_percent.clamp(0.0, 50.0);
     plan.deviation_threshold_percent = plan.deviation_threshold_percent.clamp(0.0, 50.0);
 }
 
@@ -747,7 +746,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
                 .iter()
                 .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
                 .collect();
-            let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, plan.reserve_percent, now);
+            let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, now);
             let eval = match (w.window_minutes, w.resets_at) {
                 (Some(m), Some(r)) => planner::eval_plan_with_anchor(&plan, m, r, w.remaining_percent, now, anchor.as_ref()),
                 _ => None,
@@ -940,7 +939,6 @@ fn plan_curve(
 /// 用户在额度详情页主动启用「按重置卡规划」：以当前剩余为基线、卡过期时间为计划截止。
 pub fn start_card_plan(state: &AppState, platform: &str, pool_id: &str, window_kind: &str) -> Result<planner::PlanAnchor, String> {
     let now = now_ts();
-    let settings = state.settings();
     let snaps = state.store.load_pool_snapshots();
     let snap = snaps
         .iter()
@@ -954,10 +952,6 @@ pub fn start_card_plan(state: &AppState, platform: &str, pool_id: &str, window_k
     let resets_at = w.resets_at.ok_or_else(|| "该窗口缺少重置时间，无法用重置卡规划".to_string())?;
     if w.remaining_percent <= 0.0 {
         return Err("当前剩余额度为 0，无需按重置卡规划".into());
-    }
-    let plan = state.plan_for(&settings, pool_id);
-    if w.remaining_percent <= plan.reserve_percent {
-        return Err("当前剩余已不高于应急储备，无需用重置卡加速".into());
     }
     let deadline = earliest_card_deadline(snap, resets_at, now)
         .ok_or_else(|| "当前没有早于周期重置的可用重置卡".to_string())?;
@@ -1040,7 +1034,7 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         .filter(|s| s.captured_at >= pace_since)
         .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
         .collect();
-    let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, plan.reserve_percent, now);
+    let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, now);
 
     let (curve, samples) = match (w.window_minutes, w.resets_at) {
         (Some(mins), Some(resets)) => {
@@ -1212,7 +1206,7 @@ mod tests {
         assert_eq!(d.pools[0].windows.len(), 2);
         for w in &d.pools[0].windows {
             let e = w.eval.as_ref().expect("manual data with reset time should be evaluated");
-            assert!(e.plan_remaining >= e.reserve_percent && e.plan_remaining <= 100.0);
+            assert!(e.plan_remaining >= 0.0 && e.plan_remaining <= 100.0);
             assert!(!w.pace.sufficient_history, "single snapshot must not estimate pace");
         }
 
@@ -1222,14 +1216,14 @@ mod tests {
         assert!(pv.is_real == false);
         let before = pv.eval.as_ref().unwrap().plan_remaining;
 
-        // 启用临时加速：计划剩余应更低，但应急储备仍为 5%
+        // 启用临时加速：计划剩余应更低，最终归零
         let mut s2 = state.settings();
         s2.plans.entry("agy:default".into()).or_insert_with(planner::default_plan).temp_boost = true;
         replace_settings(&state,s2);
         let pv2 = build_planner_view(&state, "agy", "agy:default", "weekly").unwrap();
         assert!(pv2.plan.temp_boost);
         assert!(pv2.eval.as_ref().unwrap().plan_remaining < before);
-        assert_eq!(pv2.curve.last().unwrap().plan_remaining, 5.0);
+        assert_eq!(pv2.curve.last().unwrap().plan_remaining, 0.0);
     }
 
     #[test]
@@ -1283,7 +1277,6 @@ mod tests {
         s.refresh_provider_minutes = 0;
         let mut plan = planner::default_plan();
         plan.phases[0].share_percent = 30.0; // 合计 85
-        plan.reserve_percent = 99.0;
         plan.deviation_threshold_percent = -3.0;
         s.plans.insert("codex:codex".into(), plan);
         let saved = replace_settings(&state,s);
@@ -1292,7 +1285,6 @@ mod tests {
         let p = &saved.plans["codex:codex"];
         let sum: f64 = p.phases.iter().map(|x| x.share_percent).sum();
         assert!((sum - 100.0).abs() < 1e-6);
-        assert_eq!(p.reserve_percent, 50.0);
         assert_eq!(p.deviation_threshold_percent, 0.0);
     }
 
@@ -1472,7 +1464,7 @@ mod tests {
             assert_eq!(c.len(), 61);
             assert_eq!((c[0].ts, c[60].ts), (resets - w, *resets));
             assert!((c[0].plan_remaining - 100.0).abs() < 1e-6);
-            assert!((c[60].plan_remaining - 5.0).abs() < 1e-6);
+            assert!((c[60].plan_remaining - 0.0).abs() < 1e-6);
         }
         assert!(h.is_real);
         assert_eq!(h.window_minutes, Some(10080));
@@ -1616,7 +1608,7 @@ mod tests {
         // 旧版本写入的设置：缺少后来新增的字段（temp_boost、agy_manual 等）
         store.set_kv(
             "settings",
-            r#"{"refresh_provider_minutes":30,"refresh_intel_minutes":5,"notifications":{"enabled":false,"intel_new":false,"anomaly":false},"theme":"light","codex_enabled":false,"agy_mode":"manual","tokenusage_enabled":false,"plans":{"codex:codex":{"mode":"uniform","phases":[],"reserve_percent":10,"deviation_threshold_percent":3}}}"#,
+            r#"{"refresh_provider_minutes":30,"refresh_intel_minutes":5,"notifications":{"enabled":false,"intel_new":false,"anomaly":false},"theme":"light","codex_enabled":false,"agy_mode":"manual","tokenusage_enabled":false,"plans":{"codex:codex":{"mode":"uniform","phases":[],"deviation_threshold_percent":3}}}"#,
         );
         let state = AppState::new(store);
         let s = state.settings();
@@ -1629,7 +1621,6 @@ mod tests {
         // 自定义策略保留，缺失的阶段补默认值
         let plan = &s.plans["codex:codex"];
         assert_eq!(plan.mode, "uniform");
-        assert_eq!(plan.reserve_percent, 10.0);
         assert_eq!(plan.deviation_threshold_percent, 3.0);
         assert_eq!(plan.phases.len(), 3);
         assert!(!plan.temp_boost);

@@ -110,7 +110,7 @@ export function statusLabel(s: string): string {
 
 /**
  * 状态说明。传入 eval 时，「消耗过快」会说明是哪条判定触发：
- * 实际剩余已跌破应急储备，或按周期平均速度外推预计重置前会跌破储备
+ * 实际剩余已耗尽，或按周期平均速度外推预计重置前会耗尽
  * （后者与详情页「预计重置时还剩」的近期速度口径不同，这里点明以免看起来矛盾）。
  */
 export function statusHint(s: string, e?: PlanEval | null): string {
@@ -122,9 +122,9 @@ export function statusHint(s: string, e?: PlanEval | null): string {
     case 'fast':
       return '消耗快于计划，注意控制节奏';
     case 'over':
-      if (!e) return '已跌破应急储备或预计重置前会击穿储备';
-      if (e.actual_remaining <= e.reserve_percent) return '实际剩余已跌破应急储备';
-      return `按周期平均速度外推，预计重置前会跌破应急储备（预计剩余 ${fmtPct(e.projected_reset_remaining, 0)}）`;
+      if (!e) return '预计重置前会耗尽额度';
+      if (e.actual_remaining <= 0) return '剩余额度已耗尽';
+      return `按周期平均速度外推，预计重置前会耗尽（预计剩余 ${fmtPct(e.projected_reset_remaining, 0)}）`;
     default:
       return '';
   }

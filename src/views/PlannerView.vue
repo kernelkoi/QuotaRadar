@@ -360,7 +360,6 @@ const allSeries = computed<MultiSeries[]>(() => {
       windowStart: windowStartOf(v),
       resetsAt: v.window.resets_at,
       windowMinutes: v.window.window_minutes,
-      reserve: v.plan.reserve_percent,
       history: h?.samples ?? null,
       historyCurves: h?.curves ?? null,
       historySince: h?.since ?? null,
@@ -523,7 +522,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
           <div class="metric">
             <div class="k">计划剩余</div>
             <div class="v">{{ view.eval ? fmtPct(view.eval.plan_remaining, 1) : '—' }}</div>
-            <div class="s">{{ view.eval ? `含应急储备 ${view.eval.reserve_percent}%` : '缺少重置时间' }}</div>
+            <div class="s">{{ view.eval ? (view.plan.temp_boost ? '临时加速消耗' : '按计划曲线') : '缺少重置时间' }}</div>
           </div>
           <div class="metric">
             <div class="k">偏差（实际 − 计划）</div>
@@ -564,7 +563,6 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             :window-start="windowStart"
             :resets-at="view.window.resets_at"
             :window-minutes="view.window.window_minutes"
-            :reserve="view.plan.reserve_percent"
             :threshold="view.plan.deviation_threshold_percent"
             :mode="chartMode"
             :gap-sec="gapSec"
@@ -594,14 +592,14 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             </template>
             <div v-else class="note-text">均匀消耗模式：整个周期按时间线性消耗，忽略前中后期比例。</div>
             <div class="note-text plan-note">
-              总周期 {{ view.eval ? view.eval.total_days.toFixed(2) : '—' }} 天 · 应急储备 <b>{{ view.plan.reserve_percent }}%</b> · 偏差预警阈值 <b>±{{ view.plan.deviation_threshold_percent }} pp</b>
+              总周期 {{ view.eval ? view.eval.total_days.toFixed(2) : '—' }} 天 · 偏差预警阈值 <b>±{{ view.plan.deviation_threshold_percent }} pp</b>
               <template v-if="view.plan.temp_boost"> · <span class="boost">临时加速消耗已启用</span></template>
               <br />
-              计划剩余 = 应急储备 + (100% − 应急储备) × 原始理想剩余比例；应急储备与预警阈值分开判定。
+              计划剩余 = 原始理想剩余比例 × 基线；偏差超过阈值记为偏快/偏慢。
               <template v-if="Math.abs(shareSum - 100) > 0.01">当前占比合计 {{ shareSum.toFixed(1) }}%，保存时会自动归一化。</template>
             </div>
             <div class="note-text plan-note-more">
-              在「设置 → 额度分配策略」中可修改该额度池的阶段天数、比例、储备、阈值与模式。
+              在「设置 → 额度分配策略」中可修改该额度池的阶段天数、比例、阈值与模式。
             </div>
           </section>
 

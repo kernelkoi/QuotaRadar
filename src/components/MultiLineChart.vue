@@ -241,16 +241,6 @@ const xTicks = computed(() => {
 // Y 轴刻度：全周期与近 N 天固定 25 步长，最近视图按区间取整
 const yTicks = computed(() => (props.mode === 'recent' && hasDomain.value ? niceTicks(yRange.value.min, yRange.value.max, 4) : [0, 25, 50, 75, 100]));
 
-const reserveMin = computed(() => {
-  const vals = props.series.map((s) => s.reserve).filter((v) => v > 0);
-  return vals.length ? Math.min(...vals) : 0;
-});
-const reserveMax = computed(() => {
-  const vals = props.series.map((s) => s.reserve).filter((v) => v > 0);
-  return vals.length ? Math.max(...vals) : 0;
-});
-const reserveVisible = computed(() => hasDomain.value && reserveMin.value > 0 && reserveMin.value > yRange.value.min + 0.001);
-
 const nowX = computed(() => (hasDomain.value ? x(props.now) : null));
 const nowInRange = computed(() => {
   if (!hasDomain.value) return false;
@@ -319,14 +309,6 @@ function tickLabel(v: number): string {
           <rect v-for="r in uncovered" :key="r.key" :x="r.x1" :y="PAD.t" :width="r.width" :height="plotH" fill="var(--subtle)" />
           <text v-for="r in uncovered.filter((u) => u.showLabel)" :key="`label-${r.key}`" :x="r.labelX" :y="PAD.t + plotH - 8" text-anchor="middle" font-size="10" fill="var(--text3)">未采集</text>
         </g>
-
-        <!-- 应急储备区（取各池最小值） -->
-        <template v-if="reserveVisible">
-          <rect :x="PAD.l" :y="y(reserveMin)" :width="plotW" :height="Math.max(0, PAD.t + plotH - y(reserveMin))" fill="var(--border)" />
-          <text :x="PAD.l + 6" :y="y(reserveMin) - 5" font-size="10.5" fill="var(--text3)">
-            应急储备 {{ reserveMin === reserveMax ? reserveMin : `${reserveMin}–${reserveMax}` }}%
-          </text>
-        </template>
 
         <!-- x 轴刻度 -->
         <text v-for="t in xTicks" :key="t.ts" :x="t.px" :y="H - 8" :text-anchor="t.anchor" font-size="11" fill="var(--text3)">{{ t.label }}</text>
@@ -430,9 +412,6 @@ function tickLabel(v: number): string {
       </button>
       <span class="legend-item legend-note">实线+标记=实际剩余，虚线=计划剩余</span>
       <span v-if="hasDomain && uncovered.length" class="legend-item"><span class="swatch uncovered"></span>未采集</span>
-      <span v-if="hasWindow && mode === 'recent' && reserveMin > 0 && !reserveVisible" class="legend-item legend-note">
-        应急储备 {{ reserveMin }}% 在视野下方，可切「全周期」查看
-      </span>
       <span class="spacer"></span>
       <span v-if="hasDomain" class="chart-mode">
         <button :class="{ on: mode === 'recent' }" @click="emit('update:mode', 'recent')">最近</button>

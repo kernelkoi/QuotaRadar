@@ -26,7 +26,6 @@ function defaultPlan(): PlanConfig {
       { key: 'middle', label: '中期', days: 3, share_percent: 38 },
       { key: 'late', label: '后期', days: 2, share_percent: 17 },
     ],
-    reserve_percent: 5,
     deviation_threshold_percent: 5,
     temp_boost: false,
   };
@@ -168,7 +167,6 @@ function sanitizeForSave(): Settings {
       ph.days = clamp(Number(ph.days) || 1, 0.1, 60);
       ph.share_percent = clamp(Number(ph.share_percent) || 0, 0, 100);
     }
-    plan.reserve_percent = clamp(Number(plan.reserve_percent) || 0, 0, 50);
     plan.deviation_threshold_percent = clamp(Number(plan.deviation_threshold_percent) || 0, 0, 50);
   }
   return s;
@@ -486,10 +484,6 @@ function providerDot(s: string) {
               <div v-else class="note-text">均匀消耗：按周期进度线性消耗，不受前中后期比例影响（占比合计 {{ shareSum(planOf(p.id)).toFixed(0) }}% 仅保留不生效）。</div>
               <div class="plan-params">
                 <label class="field">
-                  <span>应急储备比例 (%)</span>
-                  <input class="input num" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 应急储备比例（%）`" v-model.number="planOf(p.id).reserve_percent" />
-                </label>
-                <label class="field">
                   <span>消耗偏差预警阈值 (pp)</span>
                   <input class="input num" type="number" min="0" max="50" step="1" :aria-label="`${p.label} 消耗偏差预警阈值（pp）`" v-model.number="planOf(p.id).deviation_threshold_percent" />
                 </label>
@@ -498,7 +492,7 @@ function providerDot(s: string) {
                   <button class="switch" :class="{ on: planOf(p.id).temp_boost }" role="switch" :aria-checked="planOf(p.id).temp_boost" :aria-label="`${p.label} 临时加速消耗`" @click="togglePoolBoost(p.id)"></button>
                 </div>
               </div>
-              <p class="note-text">应急储备与预警阈值分开计算：偏差超过阈值记为偏快/偏慢；实际剩余跌破储备或按平均速度预计会跌破储备时记为“消耗过快”。</p>
+              <p class="note-text">偏差超过阈值记为偏快/偏慢；实际剩余耗尽或按平均速度预计重置前会耗尽时记为“消耗过快”。</p>
             </div>
           </section>
         </template>

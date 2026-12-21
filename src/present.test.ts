@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   barPlan,
-  barReserve,
   barTone,
   deviationDirText,
   deviationText,
@@ -59,7 +58,7 @@ const NO_PACE: Pace = {
   exhausted_before_reset: null,
 };
 
-const PLAN: PlanConfig = { mode: 'uniform', phases: [], reserve_percent: 10, deviation_threshold_percent: 5, temp_boost: false };
+const PLAN: PlanConfig = { mode: 'uniform', phases: [], deviation_threshold_percent: 5, temp_boost: false };
 
 const NOW = 1_700_000_000;
 
@@ -95,7 +94,6 @@ function evalOf(status: PlanEval['status'], deviation: number, windowEnded = fal
     deviation,
     status,
     today_budget: 7,
-    reserve_percent: 15,
     threshold: 5,
     projected_reset_remaining: 3.2,
     window_ended: windowEnded,
@@ -177,11 +175,6 @@ test('barPlan / barTone：周期结束或无法评估时计划标记消失、额
   assert.equal(barPlan(windowOf({}, evalOf('on_track', 0))), 36.825);
   assert.equal(barTone(windowOf({}, evalOf('fast', -5))), 'warn');
   assert.equal(barTone(windowOf({}, evalOf('over', -20))), 'bad');
-});
-
-test('barReserve：有评估时取评估里的储备比例，否则取计划配置', () => {
-  assert.equal(barReserve(windowOf()), 10);
-  assert.equal(barReserve(windowOf({}, evalOf('on_track', 0))), 15);
 });
 
 test('resetText：缺少重置时间时明确提示，已过期按 0 秒处理', () => {

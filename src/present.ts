@@ -80,11 +80,6 @@ export function barTone(wv: WindowView): BarTone {
   return wv.eval && !wv.eval.window_ended ? statusTone(wv.eval.status) : 'muted';
 }
 
-/** 应急储备比例 */
-export function barReserve(wv: WindowView): number {
-  return wv.eval ? wv.eval.reserve_percent : wv.plan.reserve_percent;
-}
-
 /** 距重置的倒计时文案 */
 export function resetText(wv: WindowView, now: number): string {
   if (!wv.window.resets_at) return '缺少重置时间';

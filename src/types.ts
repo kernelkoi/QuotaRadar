@@ -46,7 +46,6 @@ export interface Phase {
 export interface PlanConfig {
   mode: 'front_loaded' | 'uniform' | string;
   phases: Phase[];
-  reserve_percent: number;
   deviation_threshold_percent: number;
   temp_boost: boolean;
 }
@@ -65,7 +64,6 @@ export interface PlanEval {
   deviation: number;
   status: PlanStatus;
   today_budget: number;
-  reserve_percent: number;
   threshold: number;
   projected_reset_remaining: number;
   window_ended: boolean;
@@ -273,7 +271,6 @@ export interface MultiSeries {
   resetsAt: number | null;
   /** 窗口时长（分钟）；显式 null 表示没有窗口时长（如机场套餐），不开放「近 N 天」 */
   windowMinutes?: number | null;
-  reserve: number;
   /** 「近 N 天」视图的数据（未加载时为 null 或缺省）：跨周期采样、各周期计划曲线与回看起点 */
   history?: PlannerSample[] | null;
   historyCurves?: CurvePoint[][] | null;

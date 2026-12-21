@@ -52,7 +52,7 @@ preview/                     界面方案预览页（5 小时换算卡片、设�
 - `src-tauri/src/providers/agy.rs` — `agy usage --json` 解析及手动/模拟数据。
 - `src-tauri/src/intelligence/tokenusage.rs` — tokenusage.dev 适配与去重。
 - `src/views/OverviewView.vue` — 额度卡片（剩余、理想剩余标记、状态、重置倒计时与北京时间、5 小时 ↔ 周额度换算估算）与官方重置公告提醒。
-- `src/views/PoolDetailView.vue` — 额度详情页：指标、应急储备条、重置卡、完整数据来源与规划曲线入口。
+- `src/views/PoolDetailView.vue` — 额度详情页：指标、重置卡、完整数据来源与规划曲线入口。
 
 ## Development Commands
 

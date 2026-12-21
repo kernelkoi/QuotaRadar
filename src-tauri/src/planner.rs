@@ -18,7 +18,6 @@ pub fn default_plan() -> PlanConfig {
             Phase { key: "middle".into(), label: "中期".into(), days: 3.0, share_percent: 38.0 },
             Phase { key: "late".into(), label: "后期".into(), days: 2.0, share_percent: 17.0 },
         ],
-        reserve_percent: 5.0,
         deviation_threshold_percent: 5.0,
         temp_boost: false,
     }
@@ -116,24 +115,19 @@ pub fn used_fraction(cfg: &PlanConfig, progress: f64) -> f64 {
     1.0
 }
 
-/// 计划剩余额度 = 应急储备 + (100% - 应急储备) × 原始理想剩余比例。
-/// 启用临时加速时对原始理想剩余比例做幂次压缩（更快消耗），应急储备保持不变。
+/// 计划剩余额度 = 100% × 原始理想剩余比例。
+/// 启用临时加速时对原始理想剩余比例做幂次压缩（更快消耗）。
 pub fn plan_remaining_at(cfg: &PlanConfig, progress: f64) -> f64 {
     plan_remaining_with_baseline(cfg, 100.0, progress)
 }
 
-/// 以某个剩余额度为基线计算计划剩余：应急储备固定在下方，基线以上的部分按同一形状消耗。
+/// 以某个剩余额度为基线计算计划剩余：基线按同一形状消耗。
 /// 临时重置、部分恢复后以观测到的剩余额度为新基线重算，避免继续沿用旧周期的满额曲线。
 pub fn plan_remaining_with_baseline(cfg: &PlanConfig, baseline: f64, progress: f64) -> f64 {
-    let reserve = cfg.reserve_percent.clamp(0.0, 50.0);
     let baseline = baseline.clamp(0.0, 100.0);
-    if baseline <= reserve {
-        // 已跌破应急储备：不再给出可继续消耗的计划空间，保持当前剩余即可。
-        return baseline;
-    }
     let raw_remaining = (1.0 - used_fraction(cfg, progress)).clamp(0.0, 1.0);
     let effective = if cfg.temp_boost { raw_remaining.powf(1.5) } else { raw_remaining };
-    reserve + (baseline - reserve) * effective
+    baseline * effective
 }
 
 /// 计划重锚点：外部额度突变（提前重置、部分恢复、重置时间变化、额度回落）或用户启用
@@ -187,7 +181,6 @@ pub struct PlanEval {
     pub status: PlanStatus,
     /// 今日（当前周期日）剩余建议可用额度（百分点）
     pub today_budget: f64,
-    pub reserve_percent: f64,
     pub threshold: f64,
     /// 按周期以来平均速度外推的重置时剩余（百分点）
     pub projected_reset_remaining: f64,
@@ -246,7 +239,6 @@ pub fn eval_plan_with_anchor(
     let raw_ideal_remaining = (1.0 - used_fraction(cfg, plan_progress)) * 100.0;
     let plan_remaining = plan_remaining_with_baseline(cfg, baseline, plan_progress);
     let deviation = actual_remaining - plan_remaining;
-    let reserve = cfg.reserve_percent.clamp(0.0, 50.0);
     let threshold = cfg.deviation_threshold_percent.max(0.0);
     let projected_reset_remaining = if plan_progress >= MIN_PROJECTION_PROGRESS {
         (baseline - (baseline - actual_remaining) / plan_progress).clamp(0.0, 100.0)
@@ -256,8 +248,8 @@ pub fn eval_plan_with_anchor(
     let status = if deviation > threshold {
         PlanStatus::Under
     } else if deviation < -threshold {
-        // 与预警阈值分开：应急储备被击穿或预计重置前会击穿储备 → 消耗过快
-        if actual_remaining <= reserve || projected_reset_remaining < reserve {
+        // 预计耗尽：实际已用完或按平均速度外推到重置时会归零 → 消耗过快（严重）
+        if actual_remaining <= 0.0 || projected_reset_remaining <= 0.0 {
             PlanStatus::Over
         } else {
             PlanStatus::Fast
@@ -287,7 +279,6 @@ pub fn eval_plan_with_anchor(
         deviation,
         status,
         today_budget,
-        reserve_percent: reserve,
         threshold,
         projected_reset_remaining,
         window_ended: now >= resets_at,
@@ -388,7 +379,7 @@ pub struct Pace {
     pub eta_exhaust_at: Option<i64>,
     /// 按近期消耗速度外推到重置时的剩余额度（百分点）；无足够历史或无重置时间时为 None
     pub projected_reset_remaining: Option<f64>,
-    /// 预计重置时剩余低于应急储备（或已耗尽）时为 true
+    /// 预计重置时剩余为 0（会耗尽）时为 true
     pub exhausted_before_reset: Option<bool>,
 }
 
@@ -398,7 +389,6 @@ pub fn compute_pace(
     samples: &[SamplePoint],
     actual_remaining: f64,
     resets_at: Option<i64>,
-    reserve_percent: f64,
     now: i64,
 ) -> Pace {
     let mut pts: Vec<&SamplePoint> = samples.iter().filter(|s| s.captured_at <= now + 5).collect();
@@ -454,7 +444,7 @@ pub fn compute_pace(
     let remaining_hours = resets_at.map(|r| ((r - now) as f64 / 3600.0).max(0.0));
     let required = remaining_hours.and_then(|h| {
         if h > 0.01 {
-            Some(((actual_remaining - reserve_percent).max(0.0)) / h)
+            Some(actual_remaining.max(0.0) / h)
         } else {
             Some(0.0)
         }
@@ -465,9 +455,9 @@ pub fn compute_pace(
     } else {
         None
     };
-    // 按近期斜率外推到重置时的剩余，并与应急储备比较；与「预计重置时还剩」展示口径一致
+    // 按近期斜率外推到重置时的剩余；为 0 表示预计重置前会耗尽，与「预计重置时还剩」展示口径一致
     let projected_reset_remaining = remaining_hours.map(|h| (actual_remaining - slope * h).clamp(0.0, 100.0));
-    let exhausted_before_reset = projected_reset_remaining.map(|p| p < reserve_percent);
+    let exhausted_before_reset = projected_reset_remaining.map(|p| p <= 0.0);
     Pace {
         sufficient_history: true,
         sample_count: recent.len(),
@@ -683,16 +673,16 @@ mod tests {
     }
 
     #[test]
-    fn phase_shares_and_reserve() {
+    fn phase_shares_and_remaining() {
         let cfg = default_plan();
         approx(used_fraction(&cfg, 2.0 / 7.0) * 100.0, 45.0);
         approx(used_fraction(&cfg, 5.0 / 7.0) * 100.0, 83.0);
         approx(used_fraction(&cfg, 1.0) * 100.0, 100.0);
-        // progress=0 → 计划剩余 100；progress=1 → 应急储备 5
+        // progress=0 → 计划剩余 100；progress=1 → 0
         approx(plan_remaining_at(&cfg, 0.0), 100.0);
-        approx(plan_remaining_at(&cfg, 1.0), 5.0);
-        // 中途：raw=1-0.45=0.55 → 5 + 95*0.55 = 57.25
-        approx(plan_remaining_at(&cfg, 2.0 / 7.0), 57.25);
+        approx(plan_remaining_at(&cfg, 1.0), 0.0);
+        // 中途：raw=1-0.45=0.55 → 100*0.55 = 55
+        approx(plan_remaining_at(&cfg, 2.0 / 7.0), 55.0);
     }
 
     #[test]
@@ -709,7 +699,7 @@ mod tests {
         let mut cfg = default_plan();
         cfg.mode = "uniform".into();
         approx(used_fraction(&cfg, 0.37), 0.37);
-        approx(plan_remaining_at(&cfg, 0.5), 5.0 + 95.0 * 0.5);
+        approx(plan_remaining_at(&cfg, 0.5), 50.0);
     }
 
     #[test]
@@ -729,7 +719,7 @@ mod tests {
     }
 
     #[test]
-    fn status_threshold_and_reserve_are_independent() {
+    fn status_threshold_rules() {
         let cfg = default_plan();
         // 窗口：7 天；now 在周期起点 (progress=0)，plan=100
         let resets = 1_000_000_000i64;
@@ -742,14 +732,14 @@ mod tests {
         // progress ~0 时 projected=100 不触发 Over，属于偏快
         assert_eq!(e.status, PlanStatus::Fast);
 
-        // 周期中点：progress=0.5 (3.5 天)，理想消耗 66.5%，plan_remaining = 5+95*0.335 = 36.825
+        // 周期中点：progress=0.5 (3.5 天)，理想消耗 66.5%，plan_remaining = 100*0.335 = 33.5
         let now = start + (wmin * 60) / 2;
         let e = eval_plan(&cfg, wmin, resets, 36.0, now).unwrap();
-        approx(e.plan_remaining, 36.825);
-        approx(e.deviation, -0.825);
+        approx(e.plan_remaining, 33.5);
+        approx(e.deviation, 2.5);
         assert_eq!(e.status, PlanStatus::OnTrack);
 
-        // 实际剩余低于储备 5% → 消耗过快
+        // 实际剩余极低 → 消耗过快
         let e = eval_plan(&cfg, wmin, resets, 4.0, now).unwrap();
         assert_eq!(e.status, PlanStatus::Over);
 
@@ -759,16 +749,16 @@ mod tests {
     }
 
     #[test]
-    fn over_when_projected_breaks_reserve() {
+    fn over_when_projected_exhausts() {
         let cfg = default_plan();
         let wmin = 10080i64;
         let resets = 2_000_000_000i64;
         let start = resets - wmin * 60;
-        // progress=0.25 (1.75 天)：理想消耗 = 25 + 0.75*20 = 40 → plan_rem = 5+95*0.6 = 62
-        // 实际剩余 50 → 已用 50%；按进度外推 used_at_reset = 50/0.25 = 200 → projected=0 < reserve → Over
+        // progress=0.25 (1.75 天)：理想消耗 = 25 + 0.75*20 = 40 → plan_rem = 100*0.6 = 60
+        // 实际剩余 50 → 已用 50%；按进度外推 used_at_reset = 50/0.25 = 200 → projected=0 → Over
         let now = start + (wmin * 60) / 4;
         let e = eval_plan(&cfg, wmin, resets, 50.0, now).unwrap();
-        approx(e.plan_remaining, 62.0);
+        approx(e.plan_remaining, 60.0);
         assert!(e.deviation < -5.0);
         assert_eq!(e.status, PlanStatus::Over);
         approx(e.projected_reset_remaining, 0.0);
@@ -802,7 +792,7 @@ mod tests {
         let e = eval_plan(&cfg, wmin, resets, 0.0, resets + 100).unwrap();
         assert!(e.window_ended);
         approx(e.progress, 1.0);
-        approx(e.plan_remaining, 5.0);
+        approx(e.plan_remaining, 0.0);
     }
 
     #[test]
@@ -811,22 +801,22 @@ mod tests {
         let wmin = 10080i64;
         let resets = 1_800_000_000i64;
         let start = resets - wmin * 60;
-        // day 1 起点：今日预算 = 95% × 第 1 天权重 25 = 23.75
+        // day 1 起点：今日预算 = 第 1 天权重 25 = 25
         let e = eval_plan(&cfg, wmin, resets, 100.0, start).unwrap();
-        approx(e.today_budget, 23.75);
-        // day 1 过半：11.875
+        approx(e.today_budget, 25.0);
+        // day 1 过半：12.5
         let e = eval_plan(&cfg, wmin, resets, 100.0, start + 86400 / 2).unwrap();
-        approx(e.today_budget, 11.875);
-        // 最后一天：95% × 8 = 7.6
+        approx(e.today_budget, 12.5);
+        // 最后一天：8
         let e = eval_plan(&cfg, wmin, resets, 10.0, start + 6 * 86400).unwrap();
-        approx(e.today_budget, 7.6);
+        approx(e.today_budget, 8.0);
     }
 
     #[test]
-    fn temporary_boost_keeps_reserve() {
+    fn temporary_boost_lowers_plan() {
         let mut cfg = default_plan();
         cfg.temp_boost = true;
-        approx(plan_remaining_at(&cfg, 1.0), 5.0);
+        approx(plan_remaining_at(&cfg, 1.0), 0.0);
         approx(plan_remaining_at(&cfg, 0.0), 100.0);
         let normal = default_plan();
         assert!(plan_remaining_at(&cfg, 0.5) < plan_remaining_at(&normal, 0.5));
@@ -835,13 +825,13 @@ mod tests {
     #[test]
     fn pace_requires_enough_history() {
         let now = 1_000_000i64;
-        let p = compute_pace(&[], 80.0, Some(now + 86400), 5.0, now);
+        let p = compute_pace(&[], 80.0, Some(now + 86400), now);
         assert!(!p.sufficient_history);
         let short = vec![
             SamplePoint { captured_at: now - 1800, used_percent: 10.0 },
             SamplePoint { captured_at: now, used_percent: 12.0 },
         ];
-        let p = compute_pace(&short, 80.0, Some(now + 86400), 5.0, now);
+        let p = compute_pace(&short, 80.0, Some(now + 86400), now);
         assert!(!p.sufficient_history);
         assert!(p.eta_exhaust_at.is_none());
     }
@@ -856,18 +846,18 @@ mod tests {
             SamplePoint { captured_at: now - 3600, used_percent: 14.0 },
             SamplePoint { captured_at: now, used_percent: 16.0 },
         ];
-        let p = compute_pace(&s, 84.0, Some(now + 100 * 3600), 5.0, now);
+        let p = compute_pace(&s, 84.0, Some(now + 100 * 3600), now);
         assert!(p.sufficient_history);
         approx(p.burn_per_hour.unwrap(), 2.0);
         approx(p.burn_per_day.unwrap(), 48.0);
         // eta = now + 84/2 h = now + 42h < reset(100h)
         approx(p.eta_exhaust_at.unwrap() as f64, (now + 42 * 3600) as f64);
-        // 外推到重置时剩余 = 84 - 2*100 → 0 < 储备 5 → 会击穿储备
+        // 外推到重置时剩余 = 84 - 2*100 → 0 → 会耗尽
         approx(p.projected_reset_remaining.unwrap(), 0.0);
         assert_eq!(p.exhausted_before_reset, Some(true));
-        // required = (84-5)/100 = 0.79 pp/h → ratio = 2/0.79
-        approx(p.required_per_hour.unwrap(), 0.79);
-        approx(p.speed_ratio.unwrap(), 2.0 / 0.79);
+        // required = 84/100 = 0.84 pp/h → ratio = 2/0.84
+        approx(p.required_per_hour.unwrap(), 0.84);
+        approx(p.speed_ratio.unwrap(), 2.0 / 0.84);
     }
 
     #[test]
@@ -892,11 +882,11 @@ mod tests {
             SamplePoint { captured_at: now - 2 * 3600, used_percent: 20.0 },
             SamplePoint { captured_at: now, used_percent: 20.0 },
         ];
-        let p = compute_pace(&s, 80.0, Some(now + 86400), 5.0, now);
+        let p = compute_pace(&s, 80.0, Some(now + 86400), now);
         assert!(p.sufficient_history);
         approx(p.burn_per_hour.unwrap(), 0.0);
         assert!(p.eta_exhaust_at.is_none());
-        // 零消耗：外推剩余不变（80%），不会跌破储备
+        // 零消耗：外推剩余不变（80%），不会耗尽
         approx(p.projected_reset_remaining.unwrap(), 80.0);
         assert_eq!(p.exhausted_before_reset, Some(false));
     }
@@ -977,19 +967,17 @@ mod tests {
     }
 
     #[test]
-    fn pace_flags_reserve_breach_even_when_eta_is_after_reset() {
+    fn pace_flags_exhaustion_before_reset() {
         let now = 1_000_000i64;
-        // 剩余 20%，储备 5%；3 小时消耗 0.48pp（0.16pp/h），距重置 100h → 重置时剩余 4% < 5%
+        // 剩余 10%；3 小时消耗 3pp（1pp/h），距重置 20h → 重置时剩余 -10 → 0，会耗尽
         let s = vec![
-            SamplePoint { captured_at: now - 3 * 3600, used_percent: 79.52 },
-            SamplePoint { captured_at: now, used_percent: 80.0 },
+            SamplePoint { captured_at: now - 3 * 3600, used_percent: 87.0 },
+            SamplePoint { captured_at: now, used_percent: 90.0 },
         ];
-        let p = compute_pace(&s, 20.0, Some(now + 100 * 3600), 5.0, now);
+        let p = compute_pace(&s, 10.0, Some(now + 20 * 3600), now);
         assert!(p.sufficient_history);
-        approx(p.projected_reset_remaining.unwrap(), 4.0);
+        approx(p.projected_reset_remaining.unwrap(), 0.0);
         assert_eq!(p.exhausted_before_reset, Some(true));
-        // 名义耗尽时间晚于重置，但已预警会击穿储备
-        assert!(p.eta_exhaust_at.unwrap() > now + 100 * 3600);
     }
 
     fn pair(t: i64, s: f64, sr: Option<i64>, w: f64, wr: Option<i64>) -> RatioPair {
@@ -1091,7 +1079,7 @@ mod tests {
 
         let later = now + 86400;
         let re2 = eval_plan_with_anchor(&cfg, window_minutes, resets_at, 90.0, later, Some(&anchor)).unwrap();
-        assert!(re2.plan_remaining < 100.0 && re2.plan_remaining > re.reserve_percent);
+        assert!(re2.plan_remaining < 100.0 && re2.plan_remaining > 0.0);
         assert!(re2.anchored);
     }
 

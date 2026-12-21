@@ -74,7 +74,6 @@ pub struct PlanConfig {
     /// front_loaded | uniform
     pub mode: String,
     pub phases: Vec<Phase>,
-    pub reserve_percent: f64,
     pub deviation_threshold_percent: f64,
     /// 用户手动启用的临时加速消耗策略（仅在收到官方重置公告后由用户确认启用）。
     pub temp_boost: bool,

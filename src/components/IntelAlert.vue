@@ -37,7 +37,7 @@ function alertWindow() {
       <div class="notice-text">{{ pool.intel_alert.title }}。{{ pool.intel_alert.summary }}</div>
       <div class="notice-text">
         正常重置时间：<b>{{ alertWindow()?.window.resets_at ? fmtDateTime(alertWindow()!.window.resets_at) : '未知' }}</b>
-        <template v-if="alertWindow()?.eval?.temp_boost"> · <b>已启用临时加速消耗策略</b>（应急储备 {{ alertWindow()!.eval!.reserve_percent }}% 仍保留）</template>
+        <template v-if="alertWindow()?.eval?.temp_boost"> · <b>已启用临时加速消耗策略</b></template>
         · 请核实公告是否覆盖当前账户，不要因此把额度耗尽。
       </div>
       <div class="notice-actions">

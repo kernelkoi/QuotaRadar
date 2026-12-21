@@ -86,7 +86,6 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
             <ProgressBar
               :remaining="wv.window.remaining_percent"
               :plan="barPlan(wv)"
-              :reserve="0"
               :tone="barTone(wv)"
               plan-label
             />

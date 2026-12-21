@@ -38,7 +38,6 @@ const props = defineProps<{
   resetsAt: number | null;
   /** 窗口时长（分钟）；缺省时按 windowStart/resetsAt 推算。显式 null 表示没有窗口时长，不开放「近 N 天」 */
   windowMinutes?: number | null;
-  reserve: number;
   threshold: number;
   /** 时间范围：最近 / 全周期 / 近 N 天；由父组件持有并记忆 */
   mode: ChartMode;
@@ -249,8 +248,6 @@ const xTicks = computed(() => {
 // Y 轴刻度：全周期与近 N 天固定 25 步长，最近视图按区间取整
 const yTicks = computed(() => (props.mode === 'recent' && hasDomain.value ? niceTicks(yRange.value.min, yRange.value.max, 4) : [0, 25, 50, 75, 100]));
 
-const reserveVisible = computed(() => hasDomain.value && props.reserve > 0 && props.reserve > yRange.value.min + 0.001);
-
 const nowX = computed(() => (hasDomain.value ? x(props.now) : null));
 const nowInDomain = computed(() => {
   if (!hasDomain.value) return false;
@@ -330,12 +327,6 @@ function tickLabel(v: number): string {
           <text v-for="r in uncovered.filter((u) => u.showLabel)" :key="`label-${r.key}`" :x="r.labelX" :y="PAD.t + plotH - 8" text-anchor="middle" font-size="10" fill="var(--text3)">未采集</text>
         </g>
 
-        <!-- 应急储备区 -->
-        <template v-if="reserveVisible">
-          <rect :x="PAD.l" :y="y(reserve)" :width="plotW" :height="Math.max(0, PAD.t + plotH - y(reserve))" fill="var(--border)" />
-          <text :x="PAD.l + 6" :y="y(reserve) - 5" font-size="10.5" fill="var(--text3)">应急储备 {{ reserve }}%</text>
-        </template>
-
         <!-- x 轴刻度 -->
         <text v-for="t in xTicks" :key="t.ts" :x="t.px" :y="H - 8" :text-anchor="t.anchor" font-size="11" fill="var(--text3)">{{ t.label }}</text>
 
@@ -414,7 +405,6 @@ function tickLabel(v: number): string {
       <span class="legend-item"><span class="swatch"></span>实际剩余额度</span>
       <span class="legend-item"><span class="swatch plan"></span>计划剩余</span>
       <span v-if="threshold > 0" class="legend-item"><span class="swatch band"></span>计划区间 ±{{ threshold }}pp</span>
-      <span v-if="reserveVisible" class="legend-item"><span class="swatch reserve"></span>应急储备区</span>
       <span v-if="hasDomain && uncovered.length" class="legend-item"><span class="swatch uncovered"></span>未采集</span>
       <span class="spacer"></span>
       <span v-if="hasDomain" class="chart-mode">
