@@ -17,6 +17,14 @@ pub async fn refresh_now(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
     crate::scheduler::dispatch_anomaly_notices(&app, &state, &notices);
     crate::scheduler::dispatch_intel_notices(&app, &state, &new_items);
     let _ = app.emit("qr://updated", ());
+    // 每日明细同样按 5 分钟节流在后台拉取，完成后通知详情页重读数据库
+    let quota_state = state.inner().clone();
+    let quota_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if crate::quota_history::sync_quota_history_if_due(&quota_state.store).await {
+            let _ = quota_app.emit("qr://quota-daily", ());
+        }
+    });
     Ok(())
 }
 
@@ -61,19 +69,14 @@ pub fn get_traffic_overview(state: State<'_, Arc<AppState>>) -> crate::traffic::
     state.traffic_overview()
 }
 
-#[tauri::command]
-pub async fn get_traffic_connections(state: State<'_, Arc<AppState>>) -> Result<Vec<crate::traffic::TrafficConn>, String> {
-    state.traffic_connections().await
-}
-
-/// 机场套餐每日额度历史：优先直连机场面板拉取每日明细，失败时回退 QuotaPilot 本地数据或本机缓存。
-#[tauri::command]
-pub async fn get_quota_daily(
+/// 机场套餐每日额度历史：只读本机 SQLite 缓存，界面查询不再等待网络。
+/// 面板拉取由后台调度与手动刷新在到期时执行，完成后通过 `qr://quota-daily` 通知界面重读。
+#[tauri::command(async)]
+pub fn get_quota_daily(
     state: State<'_, Arc<AppState>>,
 ) -> Result<crate::quota_history::QuotaDailyView, String> {
-    let app = state.inner().clone();
-    let error = crate::quota_history::sync_quota_history(&app.store).await.err();
-    Ok(crate::quota_history::build_quota_daily(&app.store, error))
+    let error = crate::quota_history::last_error(&state.store);
+    Ok(crate::quota_history::build_quota_daily(&state.store, error))
 }
 
 #[tauri::command(async)]

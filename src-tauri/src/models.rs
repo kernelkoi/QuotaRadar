@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 pub const PLATFORM_CODEX: &str = "codex";
 pub const PLATFORM_AGY: &str = "agy";
-/// 机场订阅额度（读取 Clash Verge 的 profiles.yaml，只读、无凭证）
+/// 机场订阅额度（优先直连机场面板只读接口，失败回退读取 Clash Verge profiles.yaml）
 pub const PLATFORM_CLASH: &str = "clash";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,7 +138,7 @@ pub struct Settings {
     pub tokenusage_enabled: bool,
     /// 登录 Windows 后在后台启动（驻留托盘）并开始采集
     pub autostart: bool,
-    /// 是否采集机场订阅额度（读 Clash Verge profiles.yaml，只读）
+    /// 是否采集机场订阅额度（优先直连机场面板，失败回退 Clash Verge profiles.yaml，只读）
     pub clash_quota_enabled: bool,
     /// Clash Verge 配置目录；空字符串表示自动探测 %APPDATA% 下的默认目录
     pub clash_config_dir: String,

@@ -355,15 +355,6 @@ export interface TrafficOverview {
   hosts_week: TrafficHost[];
 }
 
-export interface TrafficConn {
-  host: string;
-  network: string;
-  rule: string;
-  chain: string;
-  up: number;
-  down: number;
-}
-
 export interface QuotaDailyPoint {
   date: string;
   up: number;

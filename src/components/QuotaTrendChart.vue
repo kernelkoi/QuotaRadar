@@ -24,8 +24,6 @@ const props = defineProps<{
   now: number;
   /** 采样缺口判定阈值（秒） */
   gapSec: number;
-  /** 100% 对应总量（GB）；机场额度池用它把剩余百分比换算成 GB */
-  totalGb?: number | null;
   loading?: boolean;
   error?: string;
 }>();
@@ -65,26 +63,32 @@ function y(v: number): number {
 
 const SIMPLIFY_TOL = 2;
 
-function lineOf(pts: PlannerSample[]): string {
-  const kept = simplifyPoints(pts, (s) => x(s.captured_at), (s) => y(s.remaining_percent), SIMPLIFY_TOL);
+function lineOfPoints(kept: PlannerSample[]): string {
   return kept.map((s, i) => `${i === 0 ? 'M' : 'L'}${x(s.captured_at).toFixed(1)},${y(s.remaining_percent).toFixed(1)}`).join(' ');
+}
+
+function lineOf(pts: PlannerSample[]): string {
+  return lineOfPoints(simplifyPoints(pts, (s) => x(s.captured_at), (s) => y(s.remaining_percent), SIMPLIFY_TOL));
 }
 
 // 按采样缺口切段：两端剩余相同的缺口连成平线，不同则画虚线（期间消耗未知）
 const split = computed(() => splitByGaps(sorted.value, props.gapSec));
 const solidRuns = computed(() => joinRuns(split.value, (br) => br.flat));
-const actualPaths = computed(() => solidRuns.value.filter((r) => r.length >= 2).map(lineOf));
+// 每段折线只简化一次，路径、面积、悬停点共用结果
+const simplifiedRuns = computed(() =>
+  solidRuns.value.map((run) => simplifyPoints(run, (s) => x(s.captured_at), (s) => y(s.remaining_percent), SIMPLIFY_TOL))
+);
+const drawableRuns = computed(() => simplifiedRuns.value.filter((r) => r.length >= 2));
+const actualPaths = computed(() => drawableRuns.value.map(lineOfPoints));
 const dashedPaths = computed(() =>
   split.value.bridges.filter((br) => !br.flat).map((br) => lineOf([br.from, br.to]))
 );
 
 const actualAreas = computed(() =>
-  solidRuns.value
-    .filter((run) => run.length >= 2)
-    .map((run) => {
-      const base = (PAD.t + plotH).toFixed(1);
-      return `M${x(run[0].captured_at).toFixed(1)},${base} ${lineOf(run).replace(/^M/, 'L')} L${x(run[run.length - 1].captured_at).toFixed(1)},${base} Z`;
-    })
+  drawableRuns.value.map((run) => {
+    const base = (PAD.t + plotH).toFixed(1);
+    return `M${x(run[0].captured_at).toFixed(1)},${base} ${lineOfPoints(run).replace(/^M/, 'L')} L${x(run[run.length - 1].captured_at).toFixed(1)},${base} Z`;
+  })
 );
 
 const uncovered = computed(() => {
@@ -100,8 +104,8 @@ const uncovered = computed(() => {
 
 const markers = computed<MarkerPoint[]>(() => {
   const pts: MarkerPoint[] = [];
-  for (const run of solidRuns.value) {
-    for (const s of simplifyPoints(run, (p) => x(p.captured_at), (p) => y(p.remaining_percent), SIMPLIFY_TOL)) {
+  for (const run of simplifiedRuns.value) {
+    for (const s of run) {
       pts.push({
         x: x(s.captured_at),
         y: y(s.remaining_percent),
@@ -156,11 +160,6 @@ const hoverSample = computed(() => {
   return nearestSample(ts);
 });
 const hoverX = computed(() => (hoverSample.value ? x(hoverSample.value.captured_at) : null));
-
-function gbText(percent: number): string {
-  if (!props.totalGb || props.totalGb <= 0) return '';
-  return `${((percent / 100) * props.totalGb).toFixed(2)} GB`;
-}
 
 function tickLabel(v: number): string {
   return (v % 1 === 0 ? String(v) : v.toFixed(1)) + '%';
@@ -255,16 +254,11 @@ function tickLabel(v: number): string {
         <div class="chart-tip-metric">
           <div class="k">剩余额度</div>
           <div class="v">{{ fmtPct(hoverSample.remaining_percent, 1) }}</div>
-          <div v-if="gbText(hoverSample.remaining_percent)" class="s">{{ gbText(hoverSample.remaining_percent) }}</div>
         </div>
         <div class="chart-tip-metric">
           <div class="k">已用额度</div>
           <div class="v">{{ fmtPct(hoverSample.used_percent, 1) }}</div>
-          <div v-if="gbText(hoverSample.used_percent)" class="s">{{ gbText(hoverSample.used_percent) }}</div>
         </div>
-      </div>
-      <div v-if="totalGb" class="chart-tip-foot">
-        <span>套餐总量 {{ totalGb }} GB · 本地采样</span>
       </div>
     </div>
 

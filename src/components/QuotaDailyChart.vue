@@ -40,6 +40,12 @@ function poly(points: { ts: number; value: number }[]): string {
 }
 
 const actualPaths = computed(() => (series.value?.actualRuns ?? []).filter((r) => r.length >= 2).map(poly));
+// 只有一天明细时折线无法成段，用圆点标出该累计值
+const actualDots = computed(() =>
+  (series.value?.actualRuns ?? [])
+    .filter((r) => r.length === 1)
+    .map((r) => ({ x: x(r[0].ts), y: y(r[0].value) }))
+);
 const actualAreas = computed(() =>
   (series.value?.actualRuns ?? [])
     .filter((r) => r.length >= 2)
@@ -168,6 +174,16 @@ const hoverIsForecast = computed(() => hoverDay.value !== null && hoverDay.value
           stroke-width="2.3"
           stroke-linejoin="round"
           stroke-linecap="round"
+        />
+        <circle
+          v-for="(d, i) in actualDots"
+          :key="`dot-${i}`"
+          :cx="d.x"
+          :cy="d.y"
+          r="3.5"
+          fill="var(--chart-3)"
+          stroke="var(--bg)"
+          stroke-width="1.5"
         />
         <path v-if="forecastPath" :d="forecastPath" fill="none" stroke="var(--chart-1)" stroke-width="1.8" stroke-dasharray="5 4" />
         <text

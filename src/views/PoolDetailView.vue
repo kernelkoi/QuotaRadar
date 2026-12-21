@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { listen } from '@tauri-apps/api/event';
 import type { Dashboard, IntelReadPayload, PlannerSample, PoolView, QuotaDailyView, WindowView } from '../types';
 import ProgressBar from '../components/ProgressBar.vue';
 import Icon from '../components/Icon.vue';
@@ -124,10 +125,11 @@ async function loadTrend() {
   }
 }
 
-// ---- 机场套餐每日额度：从 QuotaPilot 已同步的机场面板每日明细只读导入 ----
+// ---- 机场套餐每日额度：只读本机数据库缓存；后台调度拉取面板后发 qr://quota-daily 通知重读 ----
 const quotaDaily = ref<QuotaDailyView | null>(null);
 const quotaDailyLoading = ref(false);
 const quotaDailyError = ref('');
+let unlistenQuota: (() => void) | null = null;
 
 async function loadQuotaDaily() {
   if (props.pool.snapshot.platform !== 'clash') return;
@@ -143,9 +145,20 @@ async function loadQuotaDaily() {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   void loadTrend();
   void loadQuotaDaily();
+  try {
+    unlistenQuota = await listen('qr://quota-daily', () => {
+      void loadQuotaDaily();
+    });
+  } catch {
+    // 监听注册失败不阻止首屏加载
+  }
+});
+
+onUnmounted(() => {
+  if (unlistenQuota) unlistenQuota();
 });
 // 采集到新快照（captured_at 变化）或切换了池/窗口时重拉趋势
 watch(
@@ -157,13 +170,6 @@ watch(
 );
 
 const trendGapSec = computed(() => gapThresholdSec(props.dashboard.settings.refresh_provider_minutes));
-// 机场额度：从「已用 / 总量 GB」文案里取出套餐总量，供趋势提示换算 GB
-const trendTotalGb = computed(() => {
-  if (props.pool.snapshot.platform !== 'clash') return null;
-  const m = /\/\s*([\d.]+)\s*GB/i.exec(props.pool.snapshot.account_hint ?? '');
-  const n = m ? Number(m[1]) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : null;
-});
 </script>
 
 <template>
@@ -228,7 +234,6 @@ const trendTotalGb = computed(() => {
           :samples="trendSamples"
           :now="now"
           :gap-sec="trendGapSec"
-          :total-gb="trendTotalGb"
           :loading="trendLoading"
           :error="trendError"
         />

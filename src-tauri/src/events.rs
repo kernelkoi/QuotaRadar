@@ -73,6 +73,16 @@ fn fmt_ts(ts: Option<i64>) -> String {
 
 /// 纯函数：对比同平台/额度池/窗口的前后两次状态，判定是否出现重置或异常恢复。
 pub fn classify(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anomaly> {
+    classify_inner(prev, new, now, false)
+}
+
+/// 计量型额度（如机场套餐流量）：剩余额度随用量持续下降，短时间大幅下降 / 上升都是正常消耗，
+/// 只保留与重置时间相关的事件（正常重置、提前重置、重置时间变化）。
+pub fn classify_metered(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anomaly> {
+    classify_inner(prev, new, now, true)
+}
+
+fn classify_inner(prev: &WindowState, new: &WindowState, now: i64, metered: bool) -> Option<Anomaly> {
     let gain = new.remaining - prev.remaining;
     let elapsed = (now - prev.captured_at).max(0);
     // 滚动窗口（如 Codex 5 小时窗口）每次读取时 resetsAt 会随墙钟一起顺延；
@@ -120,7 +130,7 @@ pub fn classify(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anoma
 
     // 3. 额度大幅回落：用于识别“厂商撤销临时重置 / 临时加额”这类外部调整，
     //    避免把它当作正常消耗、进而误判为消耗过快。只在两次采样间隔较短时判断。
-    if gain <= -FULL_JUMP && !prev_expired && elapsed <= PENDING_TTL {
+    if !metered && gain <= -FULL_JUMP && !prev_expired && elapsed <= PENDING_TTL {
         return Some(Anomaly {
             kind: AnomalyKind::QuotaDrop,
             title: "额度大幅回落".into(),
@@ -142,7 +152,7 @@ pub fn classify(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anoma
             ),
         });
     }
-    if gain >= FULL_JUMP {
+    if !metered && gain >= FULL_JUMP {
         return Some(Anomaly {
             kind: AnomalyKind::EarlyReset,
             title: "疑似提前重置 / 额度完全恢复".into(),
@@ -153,7 +163,7 @@ pub fn classify(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anoma
             ),
         });
     }
-    if gain >= PARTIAL_JUMP {
+    if !metered && gain >= PARTIAL_JUMP {
         return Some(Anomaly {
             kind: AnomalyKind::PartialRecovery,
             title: "部分额度恢复".into(),
@@ -215,7 +225,9 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
     let mut events = Vec::new();
     let mut needs_recheck = false;
 
-    // 账户切换：以池级 account_hint 比较
+    // 账户切换：以池级 account_hint 比较。机场套餐的 account_hint 是「已用 / 总额」用量摘要，
+    // 每次用量变化都会变，不代表账户切换，跳过。
+    if snap.platform != crate::models::PLATFORM_CLASH {
     if let (Some(prev), Some(cur)) = (prev_account_hint, snap.account_hint.as_deref()) {
         if !prev.is_empty() && !cur.is_empty() && prev != cur && !store.has_recent_event(&snap.platform, &snap.pool_id, "account_switch", None, now - 3600) {
             events.push(NewEvent {
@@ -228,6 +240,7 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
                 notify: true,
             });
         }
+    }
     }
 
     for w in &snap.windows {
@@ -283,7 +296,12 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
             window_minutes: w.window_minutes,
             captured_at: snap.captured_at,
         };
-        if let Some(a) = classify(&prev_state, &new_state, now) {
+        let anomaly = if snap.platform == crate::models::PLATFORM_CLASH {
+            classify_metered(&prev_state, &new_state, now)
+        } else {
+            classify(&prev_state, &new_state, now)
+        };
+        if let Some(a) = anomaly {
             if a.kind.needs_confirmation() {
                 let p = Pending {
                     platform: snap.platform.clone(),
@@ -406,6 +424,44 @@ mod tests {
         let a = classify(&prev, &new, NOW).unwrap();
         assert_eq!(a.kind, AnomalyKind::QuotaRuleChange);
         assert!(!a.kind.needs_confirmation());
+    }
+
+    #[test]
+    fn metered_quota_ignores_usage_swings() {
+        let reset = Some(NOW + 20 * 86400);
+        let prev = st(80.0, reset, None);
+        // 10 分钟内流量消耗 25 个百分点属于正常使用，不报「额度大幅回落」
+        let down = WindowState { remaining: 55.0, resets_at: reset, window_minutes: None, captured_at: NOW };
+        assert!(classify_metered(&prev, &down, NOW).is_none());
+        // 剩余额度上升也不当作恢复事件
+        let up = WindowState { remaining: 95.0, resets_at: reset, window_minutes: None, captured_at: NOW };
+        assert!(classify_metered(&prev, &up, NOW).is_none());
+        // 重置时间变化仍会报出
+        let moved = WindowState { remaining: 70.0, resets_at: Some(NOW + 18 * 86400), window_minutes: None, captured_at: NOW };
+        assert_eq!(classify_metered(&prev, &moved, NOW).unwrap().kind, AnomalyKind::EarlyReset);
+        // 到期后重置时间后移 → 正常重置
+        let expired = st(5.0, Some(NOW - 60), None);
+        let renewed = WindowState { remaining: 100.0, resets_at: Some(NOW + 30 * 86400), window_minutes: None, captured_at: NOW };
+        assert_eq!(classify_metered(&expired, &renewed, NOW).unwrap().kind, AnomalyKind::NormalReset);
+    }
+
+    #[test]
+    fn clash_usage_summary_is_not_account_switch() {
+        let store = Store::open_memory().unwrap();
+        let reset = NOW + 20 * 86400;
+        let clash_snap = |captured: i64, remaining: f64, hint: &str| {
+            let mut s = snap(captured, remaining, reset, Some(hint));
+            s.platform = "clash".into();
+            s.pool_id = "clash:uid".into();
+            s.source = "clash-profile".into();
+            s.windows[0].kind = "billing".into();
+            s.windows[0].window_minutes = None;
+            s
+        };
+        store.save_pool_snapshot(&clash_snap(NOW - 60, 80.0, "10.00 / 200 GB"));
+        let next = clash_snap(NOW, 79.0, "11.00 / 200 GB");
+        let a = analyze_snapshot(&store, &next, Some("10.00 / 200 GB"), NOW);
+        assert!(a.events.iter().all(|e| e.kind != "account_switch"), "clash 用量摘要变化不应报账户切换");
     }
 
     fn snap(now: i64, remaining: f64, resets: i64, account: Option<&str>) -> PoolSnapshot {

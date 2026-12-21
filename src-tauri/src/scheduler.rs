@@ -94,6 +94,23 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
         });
     }
 
+    // 机场套餐每日明细：独立于额度采集循环按 5 分钟节流在后台拉取并写入本机库，
+    // 界面只读数据库；有新数据（或新的失败状态）时通知详情页重读。
+    {
+        let st = Arc::clone(&state);
+        let app_q = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if st.settings().clash_quota_enabled
+                    && crate::quota_history::sync_quota_history_if_due(&st.store).await
+                {
+                    let _ = app_q.emit("qr://quota-daily", ());
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+    }
+
     tauri::async_runtime::spawn(async move {
         // 先确认库是完好的，再开始写入
         run_integrity_check(&app, &state, true).await;

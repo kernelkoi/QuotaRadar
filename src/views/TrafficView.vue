@@ -2,9 +2,9 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { api } from '../api';
 import type { TrafficOverview } from '../types';
-import { fmtDateTime, fmtRelative } from '../format';
+import { fmtClock, fmtDateTime, fmtRelative } from '../format';
 
-defineProps<{ now: number }>();
+const props = defineProps<{ now: number }>();
 
 const overview = ref<TrafficOverview | null>(null);
 let timer: number | undefined;
@@ -79,16 +79,22 @@ const weekRows = computed<RankRow[]>(() => rankRows(overview.value?.hosts_week ?
 const dayMax = computed(() => Math.max(1, ...todayRows.value.map((r) => r.total)));
 const weekMax = computed(() => Math.max(1, ...weekRows.value.map((r) => r.total)));
 
+// 近 24 小时柱图：横轴固定为 [now-24h, now]，每分钟 1 个视图单位（viewBox 宽 1440）；
+// 没有采样的分钟留空，不把稀疏数据挤在一起。
 const chart = computed(() => {
   const m = overview.value?.minutes ?? [];
-  if (m.length === 0) return { bars: [], max: 1 };
-  const max = Math.max(1, ...m.map((p) => p.up + p.down));
-  const bw = 720 / m.length;
-  const bars = m.map((p, i) => {
+  const now = overview.value?.now ?? props.now;
+  const end = Math.floor(now / 60) * 60 + 60;
+  const start = end - 24 * 3600;
+  const rows = m.filter((p) => p.ts >= start && p.ts < end);
+  const ticks = [0, 12, 24].map((h) => ({ x: h * 60, label: fmtClock(start + h * 3600) }));
+  if (rows.length === 0) return { bars: [], max: 1, ticks };
+  const max = Math.max(1, ...rows.map((p) => p.up + p.down));
+  const bars = rows.map((p) => {
     const total = p.up + p.down;
-    return { x: i * bw, h: (total / max) * 70, ts: p.ts, total };
+    return { x: (p.ts - start) / 60, h: (total / max) * 70, ts: p.ts, total };
   });
-  return { bars, max };
+  return { bars, max, ticks };
 });
 </script>
 
@@ -153,12 +159,17 @@ const chart = computed(() => {
     <section class="traffic-panel">
       <h2>近 24 小时 <span>每分钟上下行合计</span></h2>
       <div v-if="chart.bars.length === 0" class="traffic-empty">还没有采样数据，运行片刻后会自动出现。</div>
-      <svg v-else class="traffic-chart" viewBox="0 0 720 78" preserveAspectRatio="none" role="img" aria-label="近 24 小时每分钟流量">
-        <line x1="0" y1="70" x2="720" y2="70" class="axis" />
-        <rect v-for="(b, i) in chart.bars" :key="i" :x="b.x" :y="70 - b.h" :width="Math.max(1, 720 / chart.bars.length - 0.6)" :height="Math.max(0.5, b.h)" rx="1" class="bar">
-          <title>{{ fmtDateTime(b.ts) }} · {{ fmtBytes(b.total) }}</title>
-        </rect>
-      </svg>
+      <template v-else>
+        <svg class="traffic-chart" viewBox="0 0 1440 78" preserveAspectRatio="none" role="img" aria-label="近 24 小时每分钟流量">
+          <line x1="0" y1="70" x2="1440" y2="70" class="axis" />
+          <rect v-for="b in chart.bars" :key="b.ts" :x="b.x" :y="70 - b.h" width="0.9" :height="Math.max(0.5, b.h)" class="bar">
+            <title>{{ fmtDateTime(b.ts) }} · {{ fmtBytes(b.total) }}</title>
+          </rect>
+        </svg>
+        <div class="traffic-axis">
+          <span v-for="t in chart.ticks" :key="t.x">{{ t.label }}</span>
+        </div>
+      </template>
       <div class="traffic-foot">
         总量为 mihomo 核心计数，包含直连与代理；域名归属来自连接采样，短连接可能未归属。
         <template v-if="overview?.last_ok_at"> · 最近成功 {{ fmtRelative(overview.last_ok_at, now) }}</template>
@@ -200,6 +211,7 @@ const chart = computed(() => {
 .traffic-chart { width: 100%; height: 78px; display: block; }
 .traffic-chart .axis { stroke: var(--track); stroke-width: 1; }
 .traffic-chart .bar { fill: var(--chart-1); opacity: 0.82; }
+.traffic-axis { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--text4); margin-top: 4px; font-variant-numeric: tabular-nums; }
 .traffic-foot { font-size: 11px; color: var(--text4); line-height: 1.6; margin-top: 10px; }
 .traffic-empty { font-size: 12px; color: var(--text4); padding: 8px 0; }
 

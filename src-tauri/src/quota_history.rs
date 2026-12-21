@@ -17,6 +17,7 @@ use time::{OffsetDateTime, UtcOffset};
 const CYCLE_KEY: &str = "quota_history_cycle";
 const FETCH_AT_KEY: &str = "quota_fetch_at";
 const SOURCE_KEY: &str = "quota_source";
+const ERROR_KEY: &str = "quota_fetch_error";
 const FETCH_MIN_INTERVAL_SECS: i64 = 300;
 const PANEL_BASE_DEFAULT: &str = "https://cn-panel.tianjiyun.org";
 const PANEL_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -55,7 +56,7 @@ pub struct QuotaDailyView {
     pub note: String,
 }
 
-/// 依次尝试：环境变量、可执行文件上级目录中的 QuotaPilot、当前目录旁边的 QuotaPilot。
+/// 依次尝试：环境变量 QUOTAPILOT_DB、可执行文件上级目录中的 QuotaPilot、当前目录旁边的 QuotaPilot。
 pub fn find_quotapilot_db() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("QUOTAPILOT_DB") {
         let pb = PathBuf::from(p);
@@ -78,8 +79,7 @@ pub fn find_quotapilot_db() -> Option<PathBuf> {
             }
         }
     }
-    let fallback = PathBuf::from(r"E:\code_project\codex\QuotaPilot\data\quotapilot.db");
-    fallback.is_file().then_some(fallback)
+    None
 }
 
 fn open_readonly(path: &PathBuf) -> Result<Connection, String> {
@@ -210,23 +210,109 @@ struct TrafficItem {
 
 #[derive(Deserialize, Default)]
 struct SubscribeData {
+    #[serde(rename = "planId", default)]
+    plan_id: Option<i64>,
     #[serde(rename = "planName", default)]
     plan_name: String,
     #[serde(rename = "totalBytes", default)]
     total_bytes: i64,
+    #[serde(rename = "usedBytes", default)]
+    used_bytes: i64,
+    #[serde(rename = "uploadBytes", default)]
+    upload_bytes: i64,
+    #[serde(rename = "downloadBytes", default)]
+    download_bytes: i64,
     #[serde(rename = "nextResetAt", default)]
     next_reset_at: Option<i64>,
     #[serde(rename = "expiredAt", default)]
     expired_at: Option<i64>,
 }
 
-fn panel_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(15));
+/// `/api/subscribe` 解析结果：额度快照（providers/clash_quota.rs）与每日明细同步共用。
+#[derive(Clone, Debug, Default)]
+pub struct PanelSubscribe {
+    pub plan_id: Option<i64>,
+    pub plan_name: String,
+    pub total_bytes: i64,
+    pub used_bytes: i64,
+    pub next_reset_at: Option<i64>,
+    pub expired_at: Option<i64>,
+}
+
+fn parse_subscribe(value: &serde_json::Value) -> Result<PanelSubscribe, String> {
+    let d: SubscribeData = serde_json::from_value(
+        value.get("data").cloned().unwrap_or(serde_json::Value::Null),
+    )
+    .map_err(|e| format!("套餐接口字段异常：{e}"))?;
+    let used = if d.used_bytes > 0 {
+        d.used_bytes
+    } else {
+        d.upload_bytes.max(0) + d.download_bytes.max(0)
+    };
+    Ok(PanelSubscribe {
+        plan_id: d.plan_id,
+        plan_name: d.plan_name,
+        total_bytes: d.total_bytes,
+        used_bytes: used,
+        next_reset_at: d.next_reset_at,
+        expired_at: d.expired_at,
+    })
+}
+
+/// 面板订阅响应的短时缓存：额度快照采集与每日明细同步几乎同时触发，避免重复请求同一接口。
+const SUBSCRIBE_CACHE_SECS: i64 = 60;
+static SUBSCRIBE_CACHE: tokio::sync::Mutex<Option<(i64, PanelSubscribe)>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// 直连机场面板读取当前套餐订阅信息（只读、短时缓存）。凭据仅在内存中使用，不落日志/数据库。
+pub async fn fetch_panel_subscribe() -> Result<PanelSubscribe, String> {
+    let mut cache = SUBSCRIBE_CACHE.lock().await;
+    let now = crate::engine::now_ts();
+    if let Some((at, sub)) = cache.as_ref() {
+        if (0..SUBSCRIBE_CACHE_SECS).contains(&(now - *at)) {
+            return Ok(sub.clone());
+        }
+    }
+    let cookie = read_quotapilot_cookie()?;
+    let value = panel_get_with_fallback("/api/subscribe", &cookie).await?;
+    let sub = parse_subscribe(&value)?;
+    if sub.total_bytes <= 0 {
+        return Err("套餐接口没有返回有效的总额度".into());
+    }
+    *cache = Some((crate::engine::now_ts(), sub.clone()));
+    Ok(sub)
+}
+
+/// 直连面板超时（秒）：较短，失败后尽快改走本机代理。
+const PANEL_DIRECT_TIMEOUT_SECS: u64 = 6;
+const PANEL_PROXY_TIMEOUT_SECS: u64 = 15;
+
+fn panel_proxy_url() -> String {
+    std::env::var("QUOTAPILOT_PANEL_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7897".to_string())
+}
+
+fn build_panel_client(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
     b = match proxy {
         Some(p) => b.proxy(reqwest::Proxy::all(p).map_err(|e| format!("代理配置失败：{e}"))?),
         None => b.no_proxy(),
     };
     b.build().map_err(|e| format!("HTTP 客户端初始化失败：{e}"))
+}
+
+/// 复用的面板 HTTP 客户端：直连与经本机代理各一个（Client 内部维护连接池）。
+fn panel_direct_client() -> Result<reqwest::Client, String> {
+    static C: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    C.get_or_init(|| build_panel_client(None, PANEL_DIRECT_TIMEOUT_SECS)).clone()
+}
+
+fn panel_proxy_client() -> Result<reqwest::Client, String> {
+    static C: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    C.get_or_init(|| build_panel_client(Some(&panel_proxy_url()), PANEL_PROXY_TIMEOUT_SECS)).clone()
 }
 
 async fn panel_get_json(
@@ -274,14 +360,14 @@ async fn panel_get_json(
 
 async fn panel_get_with_fallback(path: &str, cookie: &str) -> Result<serde_json::Value, String> {
     let base = panel_base_url();
-    let direct = panel_client(None)?;
+    let direct = panel_direct_client()?;
     match panel_get_json(&direct, &base, path, cookie).await {
         Ok(v) => Ok(v),
         Err(direct_err) => {
-            let proxy = panel_client(Some("http://127.0.0.1:7897"))?;
+            let proxy = panel_proxy_client()?;
             match panel_get_json(&proxy, &base, path, cookie).await {
                 Ok(v) => Ok(v),
-                Err(proxy_err) => Err(format!("直连失败（{direct_err}），经 7897 失败（{proxy_err}）")),
+                Err(proxy_err) => Err(format!("直连失败（{direct_err}），经本机代理失败（{proxy_err}）")),
             }
         }
     }
@@ -289,14 +375,7 @@ async fn panel_get_with_fallback(path: &str, cookie: &str) -> Result<serde_json:
 
 async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
     let cookie = read_quotapilot_cookie()?;
-    let sub_value = panel_get_with_fallback("/api/subscribe", &cookie).await?;
-    let sub: SubscribeData = serde_json::from_value(
-        sub_value.get("data").cloned().unwrap_or(serde_json::Value::Null),
-    )
-    .map_err(|e| format!("套餐接口字段异常：{e}"))?;
-    if sub.total_bytes <= 0 {
-        return Err("套餐接口没有返回有效的总额度".into());
-    }
+    let sub = fetch_panel_subscribe().await?;
 
     let traffic_value = panel_get_with_fallback("/api/traffic", &cookie).await?;
     let items: Vec<TrafficItem> = serde_json::from_value(
@@ -315,9 +394,11 @@ async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
         return Err("流量接口没有返回每日明细".into());
     }
 
+    // 本周期结束时间优先取 nextResetAt（下次周期重置）；expiredAt 是订阅整体到期时间，
+    // 自动续费套餐里两者可能相差很远（与 QuotaPilot 的 plan_cycles.ends_at 口径一致）。
     let end_date = sub
-        .expired_at
-        .or(sub.next_reset_at)
+        .next_reset_at
+        .or(sub.expired_at)
         .filter(|ts| *ts > 0)
         .map(shanghai_date)
         .unwrap_or_else(|| rows.last().map(|r| r.0.clone()).unwrap_or_default());
@@ -339,17 +420,21 @@ async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
 }
 
 /// 拉取机场面板每日明细：优先直连面板，失败时回退读取 QuotaPilot 已同步的本地数据库。
-/// 成功或回退后 5 分钟内不重复请求面板。
-pub async fn sync_quota_history(store: &Store) -> Result<usize, String> {
-    let now = crate::engine::now_ts();
-    if let Some(last) = store.get_kv(FETCH_AT_KEY).and_then(|s| s.parse::<i64>().ok()) {
-        if (0..FETCH_MIN_INTERVAL_SECS).contains(&(now - last)) && !store.quota_daily_all().is_empty() {
-            return Ok(0);
-        }
+/// 无论成功失败，5 分钟内不重复请求面板（失败原因缓存在 kv，期间界面直接读缓存）。
+fn fetch_due(store: &Store, now: i64) -> bool {
+    match store.get_kv(FETCH_AT_KEY).and_then(|s| s.parse::<i64>().ok()) {
+        Some(last) => !(0..FETCH_MIN_INTERVAL_SECS).contains(&(now - last)),
+        None => true,
     }
+}
+
+static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn sync_inner(store: &Store, now: i64) -> Result<usize, String> {
     match fetch_from_panel(store).await {
         Ok(n) => {
             store.set_kv(FETCH_AT_KEY, &now.to_string());
+            store.delete_kv(ERROR_KEY);
             Ok(n)
         }
         Err(e) => match sync_from_quotapilot(store) {
@@ -357,11 +442,36 @@ pub async fn sync_quota_history(store: &Store) -> Result<usize, String> {
                 store.set_kv(FETCH_AT_KEY, &now.to_string());
                 store.set_kv(SOURCE_KEY, "机场面板每日明细（QuotaPilot 只读回退）");
                 crate::log::warning!("机场面板直连失败，已回退读取 QuotaPilot 数据库：{e}");
-                Err(format!("机场面板直连失败，已使用 QuotaPilot 本地数据：{e}"))
+                let msg = format!("机场面板直连失败，已使用 QuotaPilot 本地数据：{e}");
+                store.set_kv(ERROR_KEY, &msg);
+                Err(msg)
             }
-            Err(_) => Err(e),
+            Err(_) => {
+                store.set_kv(FETCH_AT_KEY, &now.to_string());
+                store.set_kv(ERROR_KEY, &e);
+                Err(e)
+            }
         },
     }
+}
+
+/// 供后台调度与手动刷新调用：到期才同步。返回是否真的尝试了拉取（调用方据此通知界面重读数据库）。
+pub async fn sync_quota_history_if_due(store: &Store) -> bool {
+    if !fetch_due(store, crate::engine::now_ts()) {
+        return false;
+    }
+    let _guard = SYNC_LOCK.lock().await;
+    let now = crate::engine::now_ts();
+    if !fetch_due(store, now) {
+        return false;
+    }
+    let _ = sync_inner(store, now).await;
+    true
+}
+
+/// 最近一次后台同步失败的原因（成功时已清除）。
+pub fn last_error(store: &Store) -> Option<String> {
+    store.get_kv(ERROR_KEY).filter(|s| !s.trim().is_empty())
 }
 
 /// 从 QuotaPilot 数据库导入每日明细与当前套餐周期；返回导入的每日行数。
@@ -495,6 +605,31 @@ mod tests {
         assert!(!v.available);
         assert!(v.days.is_empty());
         assert_eq!(v.error.as_deref(), Some("未找到"));
+    }
+
+    #[test]
+    fn parses_subscribe_payload_and_prefers_used_bytes() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"status":"success","data":{"planId":7,"planName":"AI 住宅原生 IP","totalBytes":2000,"usedBytes":1200,"uploadBytes":10,"downloadBytes":20,"nextResetAt":1800000000,"expiredAt":1900000000}}"#,
+        )
+        .unwrap();
+        let sub = parse_subscribe(&v).unwrap();
+        assert_eq!(sub.plan_id, Some(7));
+        assert_eq!(sub.plan_name, "AI 住宅原生 IP");
+        assert_eq!(sub.total_bytes, 2000);
+        assert_eq!(sub.used_bytes, 1200);
+        assert_eq!(sub.next_reset_at, Some(1_800_000_000));
+        assert_eq!(sub.expired_at, Some(1_900_000_000));
+    }
+
+    #[test]
+    fn subscribe_falls_back_to_upload_plus_download_when_used_missing() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"status":"success","data":{"totalBytes":2000,"uploadBytes":10,"downloadBytes":20}}"#,
+        )
+        .unwrap();
+        let sub = parse_subscribe(&v).unwrap();
+        assert_eq!(sub.used_bytes, 30);
     }
 
     #[test]

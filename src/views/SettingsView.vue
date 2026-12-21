@@ -414,7 +414,7 @@ function providerDot(s: string) {
             <div class="setting-row">
               <div>
                 <div class="row-label">机场订阅额度</div>
-                <div class="row-desc">只读解析 Clash Verge 的 profiles.yaml，取当前订阅的已用 / 总额 / 到期，不读取任何账号凭证。</div>
+                <div class="row-desc">优先直连机场面板只读接口获取已用 / 总额 / 到期（凭据仅在内存中使用）；失败时回退只读解析 Clash Verge 的 profiles.yaml。</div>
               </div>
               <button class="switch" :class="{ on: local.clash_quota_enabled }" role="switch" :aria-checked="local.clash_quota_enabled" aria-label="启用机场订阅额度采集" @click="local.clash_quota_enabled = !local.clash_quota_enabled"></button>
             </div>

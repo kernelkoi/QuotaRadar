@@ -20,6 +20,7 @@ pub fn source_label(source: &str) -> &'static str {
     match source {
         "codex-app-server" => "真实采集 · Codex App Server",
         "agy-cli" => "真实采集 · agy usage --json",
+        "clash-panel" => "真实采集 · 机场面板 API",
         "clash-profile" => "真实采集 · Clash Verge 订阅",
         "manual" => "手动输入",
         "mock" => "模拟数据",
@@ -210,11 +211,11 @@ impl AppState {
         let agy_retry = retry_at(PLATFORM_AGY);
         let clash_retry = retry_at(PLATFORM_CLASH);
 
-        // Codex（最长 25s）、AGY（最长 45s）与机场额度（读本地文件）并行采集
+        // Codex（最长 25s）、AGY（最长 45s）与机场额度（直连面板，失败回退本地文件）并行采集
         let (codex_res, agy_res, clash_res) = tokio::join!(
             collect_unless(codex_retry, providers::collect_codex(settings.codex_enabled)),
             collect_unless(agy_retry, providers::collect_agy(&settings, now)),
-            collect_unless(clash_retry, async { providers::collect_clash(&settings, now) })
+            collect_unless(clash_retry, providers::collect_clash(&settings, now))
         );
 
         for (platform, retry_at, res) in [

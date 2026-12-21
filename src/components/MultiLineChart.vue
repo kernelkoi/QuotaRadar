@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import type { CurvePoint, MultiSeries, PlannerSample } from '../types';
 import { fmtDateTime, fmtPct, fmtSignedPp } from '../format';
 import { useChartWidth } from './chartWidth';
@@ -63,6 +63,16 @@ const sources = computed(() =>
   }))
 );
 
+// 点击图例隐藏/显示某条额度趋势；隐藏的池不参与绘图、悬停、未采集交集与重置线
+const hiddenIds = ref<Set<string>>(new Set());
+function toggleSeries(id: string) {
+  const next = new Set(hiddenIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  hiddenIds.value = next;
+}
+const visibleSources = computed(() => sources.value.filter((s) => !hiddenIds.value.has(s.id)));
+
 const starts = computed(() => props.series.map((s) => s.windowStart).filter((v): v is number => v !== null));
 const ends = computed(() => props.series.map((s) => s.resetsAt).filter((v): v is number => v !== null));
 const minStart = computed(() => (starts.value.length ? Math.min(...starts.value) : null));
@@ -111,7 +121,7 @@ const yRange = computed(() => {
   if (props.mode !== 'recent' || !hasDomain.value) return { min: 0, max: 100 };
   const { a, b } = domain.value;
   const vals: number[] = [];
-  for (const s of sources.value) {
+  for (const s of visibleSources.value) {
     for (const p of visibleOf(s.allSamples)) vals.push(p.remaining_percent);
     for (const c of s.allCurves) {
       const pa = planAt(c, a);
@@ -166,7 +176,7 @@ const MAX_MARKERS = 8;
 
 const built = computed(() => {
   const { a, b } = domain.value;
-  return sources.value.map((s) => {
+  return visibleSources.value.map((s) => {
     const visible = visibleOf(s.allSamples);
     // 按采样缺口切段：两端剩余相同的缺口连成平线，两端不同的画虚线（期间的消耗量未知）
     const split = splitByGaps(visible, props.gapSec);
@@ -191,9 +201,9 @@ const built = computed(() => {
 
 // 所有池都没有采样的时段：各池的未采集区间取交集，只有个别池断档时不标
 const uncovered = computed(() => {
-  if (!hasDomain.value || !sources.value.length) return [];
+  if (!hasDomain.value || !visibleSources.value.length) return [];
   let common: Range[] | null = null;
-  for (const s of sources.value) {
+  for (const s of visibleSources.value) {
     const ranges = uncoveredRanges(visibleOf(s.allSamples), domain.value, props.now, props.gapSec)
       .filter((r) => !r.flat)
       .map(({ a, b }) => ({ a, b }));
@@ -210,7 +220,7 @@ const uncovered = computed(() => {
 const resets = computed(() => {
   if (!daysMode.value || !hasDomain.value) return [];
   const marks = new Set<number>();
-  for (const s of sources.value) {
+  for (const s of visibleSources.value) {
     for (const t of resetMarks(visibleOf(s.allSamples), s.allCurves, domain.value.a, s.minutes)) marks.add(t);
   }
   return [...marks].sort((p, q) => p - q).map((t) => ({ t, px: x(t) }));
@@ -262,7 +272,7 @@ const hoverTs = computed(() =>
 const hoverRows = computed(() => {
   const ts = hoverTs.value;
   if (ts === null || !hasDomain.value) return [];
-  return sources.value.map((s) => {
+  return visibleSources.value.map((s) => {
     const actual = actualAt(s.allSamples, ts);
     // 跨周期：计划值取自该时刻所在的周期
     const plan = daysMode.value ? cyclePointAt(s.allCurves, ts).plan : pointAt(s.allSamples, s.allCurves[0] ?? [], ts, s.windowStart, s.resetsAt).plan;
@@ -380,7 +390,7 @@ function tickLabel(v: number): string {
     </svg>
 
     <!-- 悬停提示：该时刻各池的实际 / 计划剩余等 -->
-    <div v-if="hoverTs !== null" ref="tipEl" class="chart-tip" :style="{ left: tipPos.left + 'px', top: tipPos.top + 'px' }">
+    <div v-if="hoverTs !== null && hoverRows.length" ref="tipEl" class="chart-tip" :style="{ left: tipPos.left + 'px', top: tipPos.top + 'px' }">
       <div class="chart-tip-head">
         <span class="chart-tip-time">{{ fmtDateTime(hoverTs) }}</span>
         <span v-if="hoverTs > now" class="tag">未来</span>
@@ -406,9 +416,18 @@ function tickLabel(v: number): string {
       <div v-if="hoverHasGap" class="chart-tip-foot">≈ 该时段未采集，数值按两端插值</div>
     </div>
     <div class="legend chart-legend">
-      <span v-for="s in series" :key="s.id" class="legend-item">
-        <span class="swatch" :style="{ background: s.color }"></span>{{ s.label }}
-      </span>
+      <button
+        v-for="s in series"
+        :key="s.id"
+        type="button"
+        class="legend-item legend-toggle"
+        :class="{ off: hiddenIds.has(s.id) }"
+        :aria-pressed="!hiddenIds.has(s.id)"
+        :title="hiddenIds.has(s.id) ? '点击显示该额度趋势' : '点击隐藏该额度趋势'"
+        @click="toggleSeries(s.id)"
+      >
+        <span class="swatch" :style="{ background: hiddenIds.has(s.id) ? 'var(--border-strong)' : s.color }"></span>{{ s.label }}
+      </button>
       <span class="legend-item legend-note">实线+标记=实际剩余，虚线=计划剩余</span>
       <span v-if="hasDomain && uncovered.length" class="legend-item"><span class="swatch uncovered"></span>未采集</span>
       <span v-if="hasWindow && mode === 'recent' && reserveMin > 0 && !reserveVisible" class="legend-item legend-note">
@@ -423,3 +442,26 @@ function tickLabel(v: number): string {
     </div>
   </div>
 </template>
+
+<style scoped>
+.legend-toggle {
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.legend-toggle:hover {
+  color: var(--text);
+}
+.legend-toggle.off {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.legend-toggle:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+</style>

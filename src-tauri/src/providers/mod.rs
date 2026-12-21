@@ -45,9 +45,9 @@ pub async fn collect_codex(enabled: bool) -> CollectResult {
     }
 }
 
-/// 机场订阅额度：只读解析 Clash Verge profiles.yaml，不读取凭证。
-pub fn collect_clash(settings: &Settings, now: i64) -> CollectResult {
-    clash_quota::collect(settings, now)
+/// 机场订阅额度：优先直连机场面板只读接口，失败时回退解析 Clash Verge profiles.yaml。
+pub async fn collect_clash(settings: &Settings, now: i64) -> CollectResult {
+    clash_quota::collect(settings, now).await
 }
 
 pub async fn collect_agy(settings: &Settings, now: i64) -> CollectResult {

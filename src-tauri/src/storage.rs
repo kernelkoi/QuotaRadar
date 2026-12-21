@@ -86,11 +86,36 @@ pub struct SampleRow {
     pub is_real: bool,
 }
 
+/// 删除数据库旁边的 WAL 共享索引（`<db>-shm`）。
+/// -shm 只是 -wal 的页索引缓存，SQLite 可随时从 -wal 重新扫描重建；
+/// 异常关机 / 进程被强杀后残留的 -shm 可能与 -wal 不一致，若被信任会让查询读到错页、
+/// 甚至把主库写坏（2026-12-21 的 pool_state 索引损坏即由此引起）。
+/// 启动时在打开数据库前先删掉它，交给 SQLite 重新构建；返回是否确实删除了文件。
+pub fn remove_stale_shm(db_path: &Path) -> bool {
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    let shm = std::path::PathBuf::from(shm);
+    if !shm.exists() {
+        return false;
+    }
+    match std::fs::remove_file(&shm) {
+        Ok(()) => {
+            crate::log::info!("已删除上次残留的共享索引 {}，将由 WAL 重新构建", shm.display());
+            true
+        }
+        Err(e) => {
+            crate::log::warning!("删除残留的共享索引 {} 失败：{e}", shm.display());
+            false
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        remove_stale_shm(path);
         let conn = Connection::open(path)?;
         let s = Self { conn: Mutex::new(conn) };
         s.init()?;
@@ -142,17 +167,16 @@ impl Store {
              CREATE TABLE IF NOT EXISTS traffic_minute(
                minute INTEGER PRIMARY KEY,
                up INTEGER NOT NULL,
-               down INTEGER NOT NULL,
-               samples INTEGER NOT NULL
+               down INTEGER NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS traffic_host_minute(
-               minute INTEGER NOT NULL,
+             CREATE TABLE IF NOT EXISTS traffic_host_hour(
+               hour INTEGER NOT NULL,
                host TEXT NOT NULL,
                up INTEGER NOT NULL,
                down INTEGER NOT NULL,
-               PRIMARY KEY(minute, host)
+               PRIMARY KEY(hour, host)
              );
-             CREATE INDEX IF NOT EXISTS idx_traffic_host_minute ON traffic_host_minute(minute);
+             CREATE INDEX IF NOT EXISTS idx_traffic_host_hour ON traffic_host_hour(hour);
              CREATE TABLE IF NOT EXISTS quota_daily(
                stat_date TEXT PRIMARY KEY,
                up INTEGER NOT NULL,
@@ -161,6 +185,51 @@ impl Store {
                updated_at INTEGER NOT NULL
              );",
         )?;
+        drop(c);
+        self.migrate_traffic_tables()?;
+        Ok(())
+    }
+
+    /// 旧库迁移：
+    /// - 域名流量由「分钟 × 域名」合并为「小时 × 域名」（域名排行只需今日 / 近 7 天）；
+    /// - traffic_minute 去掉未使用的 samples 列。
+    fn migrate_traffic_tables(&self) -> rusqlite::Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let has_table = |c: &Connection, name: &str| -> rusqlite::Result<bool> {
+            c.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                params![name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|o| o.is_some())
+        };
+        if has_table(&c, "traffic_host_minute")? {
+            let tx = c.transaction()?;
+            tx.execute_batch(
+                "INSERT INTO traffic_host_hour(hour,host,up,down)
+                   SELECT (minute/3600)*3600, host, SUM(up), SUM(down)
+                   FROM traffic_host_minute WHERE 1 GROUP BY 1, 2
+                   ON CONFLICT(hour,host) DO UPDATE SET up=up+excluded.up, down=down+excluded.down;
+                 DROP TABLE traffic_host_minute;",
+            )?;
+            tx.commit()?;
+        }
+        let has_samples = c
+            .prepare("PRAGMA table_info(traffic_minute)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .flatten()
+            .any(|col| col == "samples");
+        if has_samples {
+            let tx = c.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE traffic_minute_new(minute INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL);
+                 INSERT INTO traffic_minute_new(minute,up,down) SELECT minute,up,down FROM traffic_minute;
+                 DROP TABLE traffic_minute;
+                 ALTER TABLE traffic_minute_new RENAME TO traffic_minute;",
+            )?;
+            tx.commit()?;
+        }
         Ok(())
     }
 
@@ -316,36 +385,47 @@ impl Store {
         log_db_err("prune_events", c.execute("DELETE FROM events WHERE detected_at<?1", params![before]));
     }
 
-    /// 累加某一分钟的代理流量（来源 mihomo /traffic 的累计差值）。
-    pub fn add_traffic_minute(&self, minute: i64, up: i64, down: i64) {
-        if up <= 0 && down <= 0 {
+    /// 一次采样写入：分钟总量（traffic_minute）+ 按小时聚合的域名增量（traffic_host_hour），
+    /// 全部放在同一事务里，避免每 2 秒多次独立提交。
+    pub fn add_traffic_batch(&self, minute: i64, up: i64, down: i64, hosts: &[(String, i64, i64)]) {
+        let has_total = up > 0 || down > 0;
+        let host_rows: Vec<&(String, i64, i64)> =
+            hosts.iter().filter(|(_, u, d)| *u > 0 || *d > 0).collect();
+        if !has_total && host_rows.is_empty() {
             return;
         }
-        let c = self.conn.lock().unwrap();
-        log_db_err(
-            "add_traffic_minute",
-            c.execute(
-                "INSERT INTO traffic_minute(minute,up,down,samples) VALUES(?1,?2,?3,1)
-                 ON CONFLICT(minute) DO UPDATE SET up=up+excluded.up, down=down+excluded.down, samples=samples+1",
-                params![minute, up, down],
-            ),
-        );
-    }
-
-    /// 累加某一分钟某个域名的流量（来源 /connections 的连接字节增量，可见样本口径）。
-    pub fn add_traffic_host_minute(&self, minute: i64, host: &str, up: i64, down: i64) {
-        if up <= 0 && down <= 0 {
-            return;
+        let mut c = self.conn.lock().unwrap();
+        let tx = match c.transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                crate::log::warning!("SQLite add_traffic_batch 事务失败：{e}");
+                return;
+            }
+        };
+        if has_total {
+            log_db_err(
+                "add_traffic_minute",
+                tx.execute(
+                    "INSERT INTO traffic_minute(minute,up,down) VALUES(?1,?2,?3)
+                     ON CONFLICT(minute) DO UPDATE SET up=up+excluded.up, down=down+excluded.down",
+                    params![minute, up, down],
+                ),
+            );
         }
-        let c = self.conn.lock().unwrap();
-        log_db_err(
-            "add_traffic_host_minute",
-            c.execute(
-                "INSERT INTO traffic_host_minute(minute,host,up,down) VALUES(?1,?2,?3,?4)
-                 ON CONFLICT(minute,host) DO UPDATE SET up=up+excluded.up, down=down+excluded.down",
-                params![minute, host, up, down],
-            ),
-        );
+        let hour = minute - minute.rem_euclid(3600);
+        for (host, u, d) in host_rows {
+            log_db_err(
+                "add_traffic_host_hour",
+                tx.execute(
+                    "INSERT INTO traffic_host_hour(hour,host,up,down) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(hour,host) DO UPDATE SET up=up+excluded.up, down=down+excluded.down",
+                    params![hour, host, u, d],
+                ),
+            );
+        }
+        if let Err(e) = tx.commit() {
+            crate::log::warning!("SQLite add_traffic_batch 提交失败：{e}");
+        }
     }
 
     /// 某时间点之后的每分钟总量，按分钟升序。
@@ -371,16 +451,17 @@ impl Store {
         .unwrap_or((0, 0))
     }
 
-    /// 某时间点之后按域名汇总，按总字节倒序。
+    /// 某时间点之后按域名汇总，按总字节倒序（小时桶：从包含 since 的那个小时起算）。
     pub fn traffic_host_sums(&self, since: i64, limit: i64) -> Vec<(String, i64, i64)> {
+        let from = since - since.rem_euclid(3600);
         let c = self.conn.lock().unwrap();
         let mut out = Vec::new();
         if let Ok(mut stmt) = c.prepare(
             "SELECT host, COALESCE(SUM(up),0), COALESCE(SUM(down),0)
-             FROM traffic_host_minute WHERE minute>=?1
+             FROM traffic_host_hour WHERE hour>=?1
              GROUP BY host ORDER BY (SUM(up)+SUM(down)) DESC LIMIT ?2",
         ) {
-            if let Ok(rows) = stmt.query_map(params![since, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
+            if let Ok(rows) = stmt.query_map(params![from, limit], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) {
                 out = rows.flatten().collect();
             }
         }
@@ -389,10 +470,11 @@ impl Store {
 
     /// 某时间点之后所有已归属域名的 (上行, 下行) 合计，用于计算归属覆盖率。
     pub fn traffic_host_totals(&self, since: i64) -> (i64, i64) {
+        let from = since - since.rem_euclid(3600);
         let c = self.conn.lock().unwrap();
         c.query_row(
-            "SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_host_minute WHERE minute>=?1",
-            params![since],
+            "SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_host_hour WHERE hour>=?1",
+            params![from],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap_or((0, 0))
@@ -440,11 +522,12 @@ impl Store {
     }
 
     pub fn prune_traffic(&self, before_minute: i64) {
+        let before_hour = before_minute - before_minute.rem_euclid(3600);
         let c = self.conn.lock().unwrap();
         log_db_err("prune_traffic", c.execute("DELETE FROM traffic_minute WHERE minute<?1", params![before_minute]));
         log_db_err(
             "prune_traffic_host",
-            c.execute("DELETE FROM traffic_host_minute WHERE minute<?1", params![before_minute]),
+            c.execute("DELETE FROM traffic_host_hour WHERE hour<?1", params![before_hour]),
         );
     }
 
@@ -893,6 +976,17 @@ mod tests {
     }
 
     #[test]
+    fn stale_shm_is_removed_before_opening() {
+        let path = std::env::temp_dir().join(format!("quotaradar-shm-{}.db", std::process::id()));
+        let shm = std::path::PathBuf::from(format!("{}-shm", path.display()));
+        let _ = std::fs::remove_file(&shm);
+        std::fs::write(&shm, b"stale").unwrap();
+        assert!(remove_stale_shm(&path), "残留的 -shm 应被删除");
+        assert!(!shm.exists());
+        assert!(!remove_stale_shm(&path), "没有 -shm 时不应报错");
+    }
+
+    #[test]
     fn quick_check_reports_a_corrupted_page() {
         use std::io::{Seek, SeekFrom, Write};
         let path = std::env::temp_dir().join(format!("quotaradar-corrupt-{}.db", std::process::id()));
@@ -922,6 +1016,56 @@ mod tests {
         let problem = s.quick_check().unwrap_err();
         assert!(problem.contains("Page 2"), "unexpected verdict: {problem}");
         drop(s);
+        cleanup();
+    }
+
+    #[test]
+    fn traffic_batch_aggregates_hosts_by_hour() {
+        let s = Store::open_memory().unwrap();
+        let base = 3_600 * 100; // 整点
+        s.add_traffic_batch(base + 60, 10, 100, &[("a.com".into(), 1, 50), ("b.com".into(), 2, 20)]);
+        s.add_traffic_batch(base + 120, 5, 50, &[("a.com".into(), 1, 25)]);
+        s.add_traffic_batch(base + 3660, 7, 70, &[("a.com".into(), 1, 10)]);
+        assert_eq!(s.traffic_sums(base), (22, 220));
+        assert_eq!(s.traffic_host_totals(base), (5, 105));
+        let rows = s.traffic_host_sums(base, 10);
+        assert_eq!(rows[0], ("a.com".into(), 3, 85));
+        assert_eq!(rows[1], ("b.com".into(), 2, 20));
+        // 清理：保留区间从第二个整点开始，前一小时的桶被删掉
+        s.prune_traffic(base + 3600);
+        assert_eq!(s.traffic_sums(base), (7, 70));
+        assert_eq!(s.traffic_host_sums(base, 10), vec![("a.com".into(), 1, 10)]);
+    }
+
+    #[test]
+    fn migrates_old_traffic_tables() {
+        let path = std::env::temp_dir().join(format!("quotaradar-migrate-{}.db", std::process::id()));
+        let cleanup = || {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+            }
+        };
+        cleanup();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE traffic_minute(minute INTEGER PRIMARY KEY, up INTEGER NOT NULL, down INTEGER NOT NULL, samples INTEGER NOT NULL);
+                 INSERT INTO traffic_minute VALUES(3600+60, 1, 2, 3);
+                 CREATE TABLE traffic_host_minute(minute INTEGER NOT NULL, host TEXT NOT NULL, up INTEGER NOT NULL, down INTEGER NOT NULL, PRIMARY KEY(minute, host));
+                 INSERT INTO traffic_host_minute VALUES(3600+60, 'a.com', 1, 10);
+                 INSERT INTO traffic_host_minute VALUES(3600+120, 'a.com', 2, 20);",
+            )
+            .unwrap();
+        }
+        {
+            let s = Store::open(&path).unwrap();
+            assert_eq!(s.traffic_sums(0), (1, 2));
+            assert_eq!(s.traffic_host_sums(0, 10), vec![("a.com".into(), 3, 30)]);
+            // 新写入不再要求 samples 列
+            s.add_traffic_batch(3600 + 180, 4, 5, &[("a.com".into(), 1, 1)]);
+            assert_eq!(s.traffic_sums(0), (5, 7));
+            assert_eq!(s.traffic_host_sums(0, 10), vec![("a.com".into(), 4, 31)]);
+        }
         cleanup();
     }
 }

@@ -25,6 +25,14 @@ pub struct ConnSnapshot {
     pub down: i64,
 }
 
+/// 缓存的 external-controller 地址与 secret（仅内存，不落库、不打日志）。
+#[derive(Clone)]
+struct CachedController {
+    base: String,
+    secret: String,
+    read_at: i64,
+}
+
 /// 采样器的运行时状态（不持久化）。
 #[derive(Default)]
 pub struct TrafficRuntime {
@@ -36,7 +44,16 @@ pub struct TrafficRuntime {
     pub error: Option<String>,
     pub rate_up: i64,
     pub rate_down: i64,
+    /// 缓存的 controller / secret，避免每 2 秒重读并解析 Clash 配置
+    controller: Option<CachedController>,
+    /// 上次清理历史表的时间（每小时一次即可，不必每次采样都 DELETE）
+    last_prune_at: Option<i64>,
 }
+
+/// controller / secret 缓存时长（秒）；请求失败时立即失效，下次采样重读配置。
+const CONTROLLER_CACHE_SECS: i64 = 300;
+/// 历史表清理间隔（秒）。
+const PRUNE_INTERVAL_SECS: i64 = 3600;
 
 #[derive(Serialize)]
 pub struct TrafficPoint {
@@ -78,16 +95,6 @@ pub struct TrafficOverview {
     pub hosts_week: Vec<TrafficHost>,
 }
 
-#[derive(Serialize)]
-pub struct TrafficConn {
-    pub host: String,
-    pub network: String,
-    pub rule: String,
-    pub chain: String,
-    pub up: i64,
-    pub down: i64,
-}
-
 #[derive(Deserialize, Default)]
 struct TrafficPayload {
     #[serde(default)]
@@ -115,10 +122,6 @@ struct ConnRaw {
     #[serde(default)]
     download: i64,
     #[serde(default)]
-    rule: String,
-    #[serde(default)]
-    chains: Vec<String>,
-    #[serde(default)]
     metadata: ConnMeta,
 }
 
@@ -128,8 +131,6 @@ struct ConnMeta {
     host: String,
     #[serde(default, rename = "destinationIP")]
     destination_ip: String,
-    #[serde(default)]
-    network: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -242,22 +243,49 @@ async fn get_traffic_sample(
         .map_err(|e| format!("解析 mihomo /traffic 响应失败：{e}"))
 }
 
-/// 本机时区的当天零点（秒）。取不到本地时区时退回 UTC。
+/// 本机时区的当天零点（秒）。取不到本地时区时退回 UTC 当天零点。
+/// 注：机场面板每日明细固定按北京时间（UTC+8）统计日（见 `quota_history::shanghai_date`），
+/// 本机不在 UTC+8 时两者的「今日」边界会相差几个小时。
 fn local_day_start(now: i64) -> i64 {
     use time::{Date, OffsetDateTime, UtcOffset};
     let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
     let local = match OffsetDateTime::from_unix_timestamp(now) {
         Ok(t) => t.to_offset(offset),
-        Err(_) => return now - 86400,
+        Err(_) => return now - now.rem_euclid(86400),
     };
     let d: Date = local.date();
     match d.with_hms(0, 0, 0) {
         Ok(pdt) => pdt.assume_offset(offset).unix_timestamp(),
-        Err(_) => now - 86400,
+        Err(_) => now - now.rem_euclid(86400),
     }
 }
 
 impl AppState {
+    /// 取 external-controller 地址与 secret：优先用内存缓存，过期或失败后重读 Clash 配置。
+    fn controller(&self, settings: &Settings) -> Result<(String, String), String> {
+        let now = now_ts();
+        {
+            let rt = self.traffic.lock().unwrap();
+            if let Some(c) = &rt.controller {
+                if now - c.read_at < CONTROLLER_CACHE_SECS {
+                    return Ok((c.base.clone(), c.secret.clone()));
+                }
+            }
+        }
+        let (base, secret) = read_controller(settings)?;
+        let mut rt = self.traffic.lock().unwrap();
+        rt.controller = Some(CachedController {
+            base: base.clone(),
+            secret: secret.clone(),
+            read_at: now,
+        });
+        Ok((base, secret))
+    }
+
+    fn invalidate_controller(&self) {
+        self.traffic.lock().unwrap().controller = None;
+    }
+
     /// 一次采样：先取 /traffic 累计值算区间总量，再取 /connections 算各域名增量。
     pub async fn sample_traffic(&self) -> Result<(), String> {
         let settings = self.settings();
@@ -278,9 +306,21 @@ impl AppState {
     }
 
     async fn sample_traffic_inner(&self, settings: &Settings) -> Result<(), String> {
-        let (base, secret) = read_controller(settings)?;
-        let traffic: TrafficPayload = get_traffic_sample(&self.local, &base, &secret).await?;
-        let conns: ConnectionsPayload = get_json(&self.local, &base, "/connections", &secret).await?;
+        let (base, secret) = self.controller(settings)?;
+        let fetched = async {
+            let traffic: TrafficPayload = get_traffic_sample(&self.local, &base, &secret).await?;
+            let conns: ConnectionsPayload = get_json(&self.local, &base, "/connections", &secret).await?;
+            Ok::<_, String>((traffic, conns))
+        }
+        .await;
+        let (traffic, conns) = match fetched {
+            Ok(v) => v,
+            Err(e) => {
+                // 可能是 secret / 端口变了：清掉缓存，下次采样重读配置
+                self.invalidate_controller();
+                return Err(e);
+            }
+        };
         let now = now_ts();
         let minute = now - now.rem_euclid(60);
 
@@ -324,23 +364,34 @@ impl AppState {
             new_map.insert(c.id, ConnSnapshot { up: c.upload, down: c.download });
         }
         rt.conns = new_map;
+        let due_prune = rt
+            .last_prune_at
+            .map(|t| now - t >= PRUNE_INTERVAL_SECS)
+            .unwrap_or(true);
+        if due_prune {
+            rt.last_prune_at = Some(now);
+        }
         drop(rt);
 
-        if !first && (delta_up > 0 || delta_down > 0) {
-            self.store.add_traffic_minute(minute, delta_up, delta_down);
+        let hosts: Vec<(String, i64, i64)> =
+            host_deltas.into_iter().map(|(h, (u, d))| (h, u, d)).collect();
+        let (up, down) = if first { (0, 0) } else { (delta_up, delta_down) };
+        self.store.add_traffic_batch(minute, up, down, &hosts);
+        if due_prune {
+            let retain_days = settings.traffic_retention_days.max(1) as i64;
+            self.store.prune_traffic(now - retain_days * 86400 - 60);
         }
-        for (host, (up, down)) in host_deltas {
-            self.store.add_traffic_host_minute(minute, &host, up, down);
-        }
-        let retain_days = settings.traffic_retention_days.max(1) as i64;
-        self.store.prune_traffic(now - retain_days * 86400 - 60);
         Ok(())
     }
 
     pub fn traffic_overview(&self) -> TrafficOverview {
         let now = now_ts();
         let settings = self.settings();
-        let rt = self.traffic.lock().unwrap();
+        // 只在锁内拷贝运行时字段，DB 聚合放到锁外，避免和 2 秒采样抢锁
+        let (last_poll_at, last_ok_at, error, rate_up, rate_down) = {
+            let rt = self.traffic.lock().unwrap();
+            (rt.last_poll_at, rt.last_ok_at, rt.error.clone(), rt.rate_up, rt.rate_down)
+        };
         let day_start = local_day_start(now);
         let week_start = now - 7 * 86400;
         let (today_up, today_down) = self.store.traffic_sums(day_start);
@@ -368,9 +419,9 @@ impl AppState {
         TrafficOverview {
             enabled: settings.traffic_enabled,
             now,
-            last_poll_at: rt.last_poll_at,
-            last_ok_at: rt.last_ok_at,
-            error: rt.error.clone(),
+            last_poll_at,
+            last_ok_at,
+            error,
             today_up,
             today_down,
             week_up,
@@ -380,42 +431,12 @@ impl AppState {
             attributed_week_up,
             attributed_week_down,
             poll_seconds: TRAFFIC_POLL_SECS as u32,
-            rate_up: rt.rate_up,
-            rate_down: rt.rate_down,
+            rate_up,
+            rate_down,
             minutes,
             hosts_today,
             hosts_week,
         }
-    }
-
-    /// 实时连接：打开流量页时按需拉取，不持续落库。
-    pub async fn traffic_connections(&self) -> Result<Vec<TrafficConn>, String> {
-        let settings = self.settings();
-        let (base, secret) = read_controller(&settings)?;
-        let conns: ConnectionsPayload = get_json(&self.local, &base, "/connections", &secret).await?;
-        let mut out: Vec<TrafficConn> = conns
-            .connections
-            .into_iter()
-            .map(|c| {
-                let host = if !c.metadata.host.is_empty() {
-                    c.metadata.host
-                } else if !c.metadata.destination_ip.is_empty() {
-                    c.metadata.destination_ip
-                } else {
-                    "unknown".to_string()
-                };
-                TrafficConn {
-                    host,
-                    network: c.metadata.network,
-                    rule: c.rule,
-                    chain: c.chains.first().cloned().unwrap_or_default(),
-                    up: c.upload,
-                    down: c.download,
-                }
-            })
-            .collect();
-        out.sort_by(|a, b| (b.up + b.down).cmp(&(a.up + a.down)));
-        Ok(out)
     }
 }
 
@@ -440,6 +461,7 @@ mod tests {
         .unwrap();
         assert_eq!(p.connections.len(), 1);
         assert_eq!(p.connections[0].metadata.host, "api.anthropic.com");
-        assert_eq!(p.connections[0].chains[0], "US");
+        assert_eq!(p.connections[0].upload, 10);
+        assert_eq!(p.connections[0].download, 20);
     }
 }

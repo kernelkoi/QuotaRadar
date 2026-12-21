@@ -1,11 +1,12 @@
-//! 机场订阅额度：只读解析 Clash Verge 的 `profiles.yaml`，取当前订阅的
-//! `extra.upload/download/total/expire`，不读取任何账号凭证、不修改 Clash 配置。
+//! 机场套餐额度：优先直连机场面板 `/api/subscribe`（只读，凭据仅在内存中从 QuotaPilot
+//! DPAPI 文件解密，不落日志/数据库）；失败时回退只读解析 Clash Verge 的 `profiles.yaml`
+//! 当前订阅 `extra.upload/download/total/expire`，不修改 Clash 配置。
 //!
-//! 数据新鲜度：`extra` 只在 Clash Verge 刷新订阅时更新；快照的 `captured_at`
-//! 记录本机实际采集时间，保证额度趋势能按采样节奏积累（订阅侧的更新时间可能长期不变）。
+//! 数据新鲜度：`captured_at` 记录本机实际采集时间，保证额度趋势能按采样节奏积累。
 
 use crate::models::{PoolSnapshot, QuotaWindow, Settings, PLATFORM_CLASH};
 use crate::providers::CollectResult;
+use crate::quota_history::PanelSubscribe;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -124,15 +125,63 @@ fn bytes_gb(bytes: i64) -> String {
     format!("{:.2}", bytes as f64 / 1024.0 / 1024.0 / 1024.0)
 }
 
-pub fn collect(settings: &Settings, now: i64) -> CollectResult {
-    if !settings.clash_quota_enabled {
-        return CollectResult {
-            platform: PLATFORM_CLASH.into(),
-            snapshots: vec![],
-            state: "disabled".into(),
-            message: Some("已在设置中关闭机场额度采集".into()),
-        };
+/// 沿用 Clash 订阅项的 uid 作为 pool_id，保证从 profiles.yaml 切到面板直连后历史采样不断档。
+fn profile_uid(settings: &Settings) -> Option<String> {
+    let dir = config_dir(settings)?;
+    let text = std::fs::read_to_string(dir.join("profiles.yaml")).ok()?;
+    let profiles = parse_profiles(&text).ok()?;
+    let item = pick_item(&profiles).or_else(|| {
+        let cur = profiles.current.as_deref()?;
+        profiles.items.iter().find(|it| it.uid == cur)
+    })?;
+    let uid = item.uid.trim();
+    (!uid.is_empty()).then(|| uid.to_string())
+}
+
+/// 用面板 `/api/subscribe` 的已用/总额构造机场额度池快照。
+fn snapshot_from_panel(sub: &PanelSubscribe, uid: Option<&str>, now: i64) -> Option<PoolSnapshot> {
+    let total = sub.total_bytes;
+    if total <= 0 {
+        return None;
     }
+    let used = sub.used_bytes.max(0);
+    let used_percent = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+    let remaining_percent = (100.0 - used_percent).clamp(0.0, 100.0);
+    let expire = sub.next_reset_at.or(sub.expired_at).filter(|e| *e > 0);
+    let name = sub.plan_name.trim();
+    let name = if name.is_empty() { "机场订阅" } else { name };
+    let suffix = match uid.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(u) => u.to_string(),
+        None => match sub.plan_id {
+            Some(id) => format!("panel-{id}"),
+            None => "panel".to_string(),
+        },
+    };
+    Some(PoolSnapshot {
+        platform: PLATFORM_CLASH.into(),
+        pool_id: format!("clash:{suffix}"),
+        pool_label: format!("{name} · 机场额度"),
+        plan_type: Some("订阅套餐".into()),
+        account_hint: Some(format!("{} / {} GB", bytes_gb(used), bytes_gb(total))),
+        windows: vec![QuotaWindow {
+            kind: "billing".into(),
+            label: "本周期流量额度".into(),
+            used_percent,
+            remaining_percent,
+            window_minutes: None,
+            resets_at: expire,
+        }],
+        reset_credits: None,
+        captured_at: now,
+        source: "clash-panel".into(),
+        is_real: true,
+        status: "ok".into(),
+        error: None,
+    })
+}
+
+/// 回退路径：只读解析 Clash Verge profiles.yaml 当前订阅的额度信息。
+fn collect_from_profile(settings: &Settings, now: i64) -> CollectResult {
     let Some(dir) = config_dir(settings) else {
         return CollectResult {
             platform: PLATFORM_CLASH.into(),
@@ -177,6 +226,44 @@ pub fn collect(settings: &Settings, now: i64) -> CollectResult {
             state: "unconfigured".into(),
             message: Some("profiles.yaml 中没有带额度信息的订阅".into()),
         },
+    }
+}
+
+pub async fn collect(settings: &Settings, now: i64) -> CollectResult {
+    if !settings.clash_quota_enabled {
+        return CollectResult {
+            platform: PLATFORM_CLASH.into(),
+            snapshots: vec![],
+            state: "disabled".into(),
+            message: Some("已在设置中关闭机场额度采集".into()),
+        };
+    }
+    // 主路径：直连机场面板官方只读接口（与每日明细同源，不再依赖 Clash 刷新订阅的缓存）
+    let panel_err = match crate::quota_history::fetch_panel_subscribe().await {
+        Ok(sub) => match snapshot_from_panel(&sub, profile_uid(settings).as_deref(), now) {
+            Some(snap) => {
+                return CollectResult {
+                    platform: PLATFORM_CLASH.into(),
+                    snapshots: vec![snap],
+                    state: "ok".into(),
+                    message: None,
+                }
+            }
+            None => "机场面板没有返回有效的总额度".to_string(),
+        },
+        Err(e) => e,
+    };
+    let fallback = collect_from_profile(settings, now);
+    if fallback.state == "ok" {
+        crate::log::warning!("机场面板采集失败，已回退读取 Clash Verge 订阅：{panel_err}");
+        return fallback;
+    }
+    let fallback_msg = fallback.message.unwrap_or(fallback.state);
+    CollectResult {
+        platform: PLATFORM_CLASH.into(),
+        snapshots: vec![],
+        state: "error".into(),
+        message: Some(format!("机场面板采集失败（{panel_err}）；Clash 订阅回退失败（{fallback_msg}）")),
     }
 }
 
@@ -236,6 +323,39 @@ items:
     fn no_usable_profile_returns_none() {
         let p = parse_profiles("current: x\nitems:\n  - uid: x\n    type: remote\n").unwrap();
         assert!(snapshot_from(&p,1).is_none());
+    }
+
+    #[test]
+    fn panel_subscribe_builds_snapshot_and_keeps_uid_pool_id() {
+        let sub = PanelSubscribe {
+            plan_id: Some(7),
+            plan_name: "AI 住宅原生 IP".into(),
+            total_bytes: 200 * 1024 * 1024 * 1024,
+            used_bytes: 100 * 1024 * 1024 * 1024,
+            next_reset_at: Some(1800000000),
+            ..Default::default()
+        };
+        let snap = snapshot_from_panel(&sub, Some("uid-2"), 1800000000).unwrap();
+        assert_eq!(snap.pool_id, "clash:uid-2");
+        assert_eq!(snap.source, "clash-panel");
+        assert_eq!(snap.pool_label, "AI 住宅原生 IP · 机场额度");
+        assert_eq!(snap.account_hint.as_deref(), Some("100.00 / 200.00 GB"));
+        assert!((snap.windows[0].used_percent - 50.0).abs() < 0.01);
+        assert_eq!(snap.windows[0].resets_at, Some(1800000000));
+    }
+
+    #[test]
+    fn panel_subscribe_without_uid_uses_plan_id() {
+        let sub = PanelSubscribe {
+            plan_id: Some(9),
+            plan_name: "测试".into(),
+            total_bytes: 100,
+            used_bytes: 10,
+            ..Default::default()
+        };
+        let snap = snapshot_from_panel(&sub, None, 1).unwrap();
+        assert_eq!(snap.pool_id, "clash:panel-9");
+        assert!((snap.windows[0].used_percent - 10.0).abs() < 0.01);
     }
 
     #[test]

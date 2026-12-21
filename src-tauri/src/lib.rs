@@ -176,7 +176,6 @@ pub fn run() {
             commands::set_theme,
             commands::open_external,
             commands::get_traffic_overview,
-            commands::get_traffic_connections,
             commands::get_quota_daily,
         ])
         .run(tauri::generate_context!())
