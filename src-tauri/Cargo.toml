@@ -30,6 +30,14 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # 已由 reqwest 间接引入；这里只为事件详情按本地时区格式化时间，不新增需要编译的 crate
 time = { version = "0.3", features = ["local-offset"] }
 
+# 流量监控兜底：Clash 不可用时读系统物理网卡累计收发字节（GetIfTable2，免管理员）
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+] }
+
 [profile.release]
 opt-level = "s"
 lto = true

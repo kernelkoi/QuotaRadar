@@ -328,11 +328,16 @@ export interface TrafficHost {
   down: number;
 }
 
+/** 当前采样来源：Clash 接口 / 系统网卡兜底 / 无 */
+export type TrafficSource = 'clash' | 'nic' | 'none';
+
 export interface TrafficOverview {
   enabled: boolean;
   now: number;
   last_poll_at: number | null;
   last_ok_at: number | null;
+  /** 当前来源；nic 时 error 保留 Clash 失败原因 */
+  source: TrafficSource;
   error: string | null;
   today_up: number;
   today_down: number;

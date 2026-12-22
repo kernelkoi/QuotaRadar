@@ -428,7 +428,7 @@ function providerDot(s: string) {
             <div class="setting-row">
               <div>
                 <div class="row-label">本机代理流量监控</div>
-                <div class="row-desc">只读访问本机 mihomo external-controller，记录所有经过代理端口的流量与域名归属（含直连）；不会修改任何代理配置。</div>
+                <div class="row-desc">只读访问本机 mihomo external-controller，记录经过代理的流量与域名归属（含直连）；Clash 不可用时回退读取系统物理网卡总收发（含非代理流量）。不会修改任何代理配置。</div>
               </div>
               <button class="switch" :class="{ on: local.traffic_enabled }" role="switch" :aria-checked="local.traffic_enabled" aria-label="启用本机代理流量监控" @click="local.traffic_enabled = !local.traffic_enabled"></button>
             </div>

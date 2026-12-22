@@ -44,6 +44,12 @@ const attributedWeek = computed(
   () => (overview.value?.attributed_week_up ?? 0) + (overview.value?.attributed_week_down ?? 0)
 );
 const unattributedToday = computed(() => Math.max(0, totalToday.value - attributedToday.value));
+const sourceLabel = computed(() => {
+  const s = overview.value?.source;
+  if (s === 'clash') return 'Clash 代理';
+  if (s === 'nic') return '系统网卡（含非代理）';
+  return '—';
+});
 
 function share(n: number, total: number): string {
   if (!total) return '0%';
@@ -65,7 +71,7 @@ const todayRows = computed<RankRow[]>(() => {
     const t = unattributedToday.value;
     rows.push({
       key: '__unattributed__',
-      label: '未归属（短连接 / 采样间隙）',
+      label: '未归属（短连接 / 采样间隙 / 网卡兜底）',
       up: 0,
       down: 0,
       total: t,
@@ -106,6 +112,12 @@ const chart = computed(() => {
         <div class="notice-text">可在「设置 → 数据采集 → 本机代理流量」中打开。</div>
       </div>
     </div>
+    <div v-else-if="overview && overview.error && overview.source === 'nic'" class="notice">
+      <div class="body">
+        <div class="notice-title">Clash 不可用，已回退系统网卡总量</div>
+        <div class="notice-text">{{ overview.error }}。当前统计的是本机物理网卡总收发（含直连与非代理流量），没有域名归属；Clash 恢复后自动切回。</div>
+      </div>
+    </div>
     <div v-else-if="overview && overview.error" class="notice error">
       <div class="body">
         <div class="notice-title">流量采集异常</div>
@@ -124,6 +136,8 @@ const chart = computed(() => {
         <span>当前 <span class="down">↓ {{ fmtRate(overview?.rate_down) }}</span> · <span class="up">↑ {{ fmtRate(overview?.rate_up) }}</span></span>
         <span class="tv-dot">·</span>
         <span>近 7 天 {{ fmtBytes(totalWeek) }}</span>
+        <span class="tv-dot">·</span>
+        <span>来源 {{ sourceLabel }}</span>
         <span class="tv-dot">·</span>
         <span>每 {{ overview?.poll_seconds ?? 2 }} 秒采样</span>
       </div>
@@ -171,7 +185,12 @@ const chart = computed(() => {
         </div>
       </template>
       <div class="traffic-foot">
-        总量为 mihomo 核心计数，包含直连与代理；域名归属来自连接采样，短连接可能未归属。
+        <template v-if="overview?.source === 'nic'">
+          当前为系统网卡兜底：统计物理网卡总收发，含直连与非代理流量，无域名归属；Clash 恢复后自动切回 mihomo 计数。
+        </template>
+        <template v-else>
+          总量为 mihomo 核心计数，包含直连与代理；域名归属来自连接采样，短连接可能未归属。
+        </template>
         <template v-if="overview?.last_ok_at"> · 最近成功 {{ fmtRelative(overview.last_ok_at, now) }}</template>
       </div>
     </section>

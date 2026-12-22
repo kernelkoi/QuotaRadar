@@ -2678,6 +2678,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "time",
  "tokio",
+ "windows",
  "windows-registry",
 ]
 
