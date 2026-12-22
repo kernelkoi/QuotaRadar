@@ -174,7 +174,12 @@ impl AppState {
             let rt = self.runtime.lock().unwrap();
             (rt.last_provider_cycle_at, rt.recheck_at, rt.force_provider_cycle)
         };
+        let retry_due = {
+            let rt = self.runtime.lock().unwrap();
+            rt.backoff.values().any(|b| now >= b.retry_at)
+        };
         let due = forced
+            || retry_due
             || last
                 .map(|t| now - t >= settings.refresh_provider_minutes as i64 * 60)
                 .unwrap_or(true)
@@ -347,7 +352,12 @@ impl AppState {
                 let mut rt = self.runtime.lock().unwrap();
                 let b = rt.backoff.entry(platform.clone()).or_default();
                 b.streak += 1;
-                b.retry_at = now + backoff_secs(b.streak, settings.refresh_provider_minutes);
+                let transient = res
+                    .message
+                    .as_deref()
+                    .map(providers::is_transient_network_error)
+                    .unwrap_or(false);
+                b.retry_at = now + retry_delay_secs(b.streak, settings.refresh_provider_minutes, transient);
                 let (streak, retry_at) = (b.streak, b.retry_at);
                 drop(rt);
                 crate::log::warning!(
@@ -460,6 +470,21 @@ pub fn backoff_secs(streak: u32, interval_minutes: u32) -> i64 {
     let base = (interval_minutes as i64 * 60).max(1);
     let factor = 1i64 << streak.saturating_sub(1).min(3);
     (base * factor).min(CAP_SECS.max(base))
+}
+
+/// 网络/本机代理未就绪（如刚开机、代理尚未启动）时的快速重试间隔与次数上限。
+/// 前几次失败每 30 秒重试一次，代理起来后能很快恢复；仍持续失败则回到正常退避。
+const TRANSIENT_RETRY_SECS: i64 = 30;
+const TRANSIENT_RETRY_MAX_STREAK: u32 = 8;
+
+/// 本次失败的退避时长：瞬时网络错误在前期使用较短的固定间隔，其余沿用指数退避。
+pub fn retry_delay_secs(streak: u32, interval_minutes: u32, transient: bool) -> i64 {
+    let normal = backoff_secs(streak, interval_minutes);
+    if transient && streak <= TRANSIENT_RETRY_MAX_STREAK {
+        normal.min(TRANSIENT_RETRY_SECS)
+    } else {
+        normal
+    }
 }
 
 /// 平台处于失败退避期（retry_at 有值）时跳过采集，否则执行采集。
@@ -1732,6 +1757,16 @@ mod tests {
     }
 
     #[test]
+    fn transient_network_errors_retry_quickly_then_back_off() {
+        assert_eq!(retry_delay_secs(1, 5, false), 300);
+        assert_eq!(retry_delay_secs(1, 5, true), 30);
+        assert_eq!(retry_delay_secs(4, 5, true), 30);
+        assert_eq!(retry_delay_secs(8, 5, true), 30);
+        assert_eq!(retry_delay_secs(9, 5, true), backoff_secs(9, 5), "持续失败后回到正常退避");
+        assert_eq!(retry_delay_secs(1, 1, true), 30);
+    }
+
+    #[test]
     fn backoff_grows_then_caps() {
         // 首次失败按常规间隔重试，之后 2 / 4 / 8 倍，上限 30 分钟
         assert_eq!(backoff_secs(1, 5), 300);
@@ -1856,6 +1891,25 @@ mod tests {
         state.runtime.lock().unwrap().force_intel_cycle = true;
         assert!(state.run_intel_cycle_if_due().await.is_some());
         assert!(!state.runtime.lock().unwrap().force_intel_cycle);
+    }
+
+    #[tokio::test]
+    async fn retry_due_triggers_cycle_before_interval() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let mut s = Settings::default();
+        s.codex_enabled = false;
+        s.agy_mode = "off".into();
+        replace_settings(&state, s);
+        state.run_provider_cycle().await;
+        assert!(state.run_provider_cycle_if_due().await.is_none());
+
+        // 模拟某个平台退避重试时间已到：即使还没到常规采集间隔，也应触发一轮
+        let now = now_ts();
+        state.runtime.lock().unwrap().backoff.insert(
+            PLATFORM_AGY.into(),
+            Backoff { streak: 1, retry_at: now },
+        );
+        assert!(state.run_provider_cycle_if_due().await.is_some());
     }
 
     #[test]

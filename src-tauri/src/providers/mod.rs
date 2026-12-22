@@ -14,6 +14,27 @@ pub struct CollectResult {
     pub message: Option<String>,
 }
 
+/// 是否为网络/本机代理暂不可达这类可自行恢复的瞬时错误（如开机时代理尚未启动）。
+/// 这类错误由调度层缩短重试间隔，代理就绪后尽快恢复，不必等完整退避周期。
+pub fn is_transient_network_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    [
+        "error sending request",
+        "proxyconnect",
+        "connection refused",
+        "actively refused",
+        "connectex",
+        "no such host",
+        "i/o timeout",
+        "network is unreachable",
+        "connection reset",
+        "tls handshake timeout",
+        "无法连接网络或本机代理",
+    ]
+    .iter()
+    .any(|n| m.contains(n))
+}
+
 pub async fn collect_codex(enabled: bool) -> CollectResult {
     if !enabled {
         return CollectResult {
@@ -110,5 +131,26 @@ pub async fn collect_agy(settings: &Settings, now: i64) -> CollectResult {
                 message: Some("尚未填写 Antigravity 手动额度数据".into()),
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient_network_error;
+
+    #[test]
+    fn classifies_transient_network_errors() {
+        assert!(is_transient_network_error(
+            "读取 Codex 额度被拒绝：{\"code\":-32603,\"message\":\"failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)\"}"
+        ));
+        assert!(is_transient_network_error(
+            "agy usage 执行失败（退出码 1）：proxyconnect tcp: dial tcp 127.0.0.1:7897: connectex: No connection could be made"
+        ));
+        assert!(is_transient_network_error("无法连接网络或本机代理（代理可能尚未启动，稍后会自动重试）"));
+        assert!(!is_transient_network_error(
+            "agy usage 执行失败（退出码 1）；请确认已安装 agy ≥ 1.5.22 并已登录 Antigravity CLI"
+        ));
+        assert!(!is_transient_network_error("agy usage 输出不是有效 JSON"));
+        assert!(!is_transient_network_error("读取 Codex 额度超时（app-server 未在 25 秒内返回）"));
     }
 }

@@ -149,13 +149,14 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
             }
 
             // 计算下一次唤醒时间：直接睡到下一个到期点；设置变化由 state.wake 唤醒。
-            // 失败退避的 retry_at 从失败时刻（即当轮 last_provider_cycle_at）起算且不超过一个采集间隔
-            //（见 engine::backoff_secs），因此按 last_provider_cycle_at + 间隔 唤醒时必然已过 retry_at。
+            // 瞬时网络错误会安排比常规间隔更早的 retry_at（见 engine::retry_delay_secs），
+            // 所以也要把退避重试时间纳入唤醒点，不能只按 last_cycle + 间隔睡。
             let now = now_ts();
             let settings = state.settings();
-            let (last_p, last_i, recheck) = {
+            let (last_p, last_i, recheck, retries) = {
                 let rt = state.runtime.lock().unwrap();
-                (rt.last_provider_cycle_at, rt.last_intel_cycle_at, rt.recheck_at)
+                let retries: Vec<i64> = rt.backoff.values().map(|b| b.retry_at).collect();
+                (rt.last_provider_cycle_at, rt.last_intel_cycle_at, rt.recheck_at, retries)
             };
             let mut next: Option<i64> = None;
             let mut push = |t: i64| {
@@ -168,6 +169,9 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
                 push(t + settings.refresh_intel_minutes as i64 * 60);
             }
             if let Some(t) = recheck {
+                push(t);
+            }
+            for t in retries {
                 push(t);
             }
             let next = next.unwrap_or(now + 60);

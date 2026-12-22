@@ -8,6 +8,59 @@ use tokio::process::Command;
 
 const AGY_CLI_TIMEOUT: Duration = Duration::from_secs(45);
 const AGY_OUTPUT_LIMIT: u64 = 1024 * 1024;
+const AGY_STDERR_LIMIT: u64 = 4096;
+const AGY_ERROR_DETAIL_MAX_CHARS: usize = 240;
+
+/// 把 agy 的 stderr 压成一行可展示的诊断信息：取最后一条非空行、限制长度，
+/// 并截掉可能携带凭证的片段（Bearer / token= / authorization 等）。
+fn summarize_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let lower = line.to_ascii_lowercase();
+    let mut cut = line.len();
+    for needle in ["bearer ", "token=", "password=", "secret=", "authorization:"] {
+        if let Some(pos) = lower.find(needle) {
+            cut = cut.min(pos + needle.len());
+        }
+    }
+    let visible = if cut < line.len() { &line[..cut] } else { line };
+    let mut out: String = visible.chars().take(AGY_ERROR_DETAIL_MAX_CHARS).collect();
+    if visible.chars().count() > AGY_ERROR_DETAIL_MAX_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// 根据退出码与 stderr 生成可操作的错误信息：网络/代理不可达时明确提示，
+/// 而不是笼统让人怀疑没装或没登录 agy。
+fn cli_failure_message(code: Option<i32>, stderr: &[u8]) -> String {
+    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into());
+    let detail = summarize_stderr(stderr);
+    let lower = detail.to_ascii_lowercase();
+    let network_like = [
+        "proxyconnect",
+        "connection refused",
+        "actively refused",
+        "connectex",
+        "no such host",
+        "i/o timeout",
+        "network is unreachable",
+        "connection reset",
+        "tls handshake timeout",
+    ]
+    .iter()
+    .any(|n| lower.contains(n));
+    let hint = if network_like {
+        "无法连接网络或本机代理（代理可能尚未启动，稍后会自动重试）"
+    } else {
+        "请确认已安装 agy ≥ 1.5.22 并已登录 Antigravity CLI"
+    };
+    if detail.is_empty() {
+        format!("agy usage 执行失败（退出码 {code}）；{hint}")
+    } else {
+        format!("agy usage 执行失败（退出码 {code}）：{detail}；{hint}")
+    }
+}
 
 fn label_for(minutes: i64, kind: &str) -> String {
     match (minutes, kind) {
@@ -148,7 +201,7 @@ async fn run_usage_json() -> Result<String, String> {
         cmd.args(["usage", "--json"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .current_dir(std::env::temp_dir())
             .kill_on_drop(true);
@@ -166,10 +219,33 @@ async fn run_usage_json() -> Result<String, String> {
             Err(e) => return Err(format!("无法启动 agy usage：{e}")),
         };
         let mut out = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let mut limited = stdout.take(AGY_OUTPUT_LIMIT + 1);
-            let _ = limited.read_to_end(&mut out).await;
-        }
+        let mut err = Vec::new();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let read_stdout = async {
+            if let Some(stdout) = stdout {
+                let mut limited = stdout.take(AGY_OUTPUT_LIMIT + 1);
+                let _ = limited.read_to_end(&mut out).await;
+            }
+        };
+        let read_stderr = async {
+            if let Some(mut stderr) = stderr {
+                // 持续读到 EOF 以排空管道，避免子进程因 stderr 写满而阻塞；只保留前 4 KiB。
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let room = AGY_STDERR_LIMIT as usize - err.len();
+                            if room > 0 {
+                                err.extend_from_slice(&buf[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tokio::join!(read_stdout, read_stderr);
         if out.len() as u64 > AGY_OUTPUT_LIMIT {
             // 输出超限时立即结束子进程，避免停止读取后子进程阻塞在管道写入
             let _ = child.start_kill();
@@ -178,10 +254,7 @@ async fn run_usage_json() -> Result<String, String> {
         }
         let status = child.wait().await.map_err(|e| format!("等待 agy usage 退出失败：{e}"))?;
         if !status.success() {
-            return Err(format!(
-                "agy usage 执行失败（退出码 {}）；请确认已安装 agy ≥ 1.5.22 并已登录 Antigravity CLI",
-                status.code().map(|c| c.to_string()).unwrap_or_else(|| "未知".into())
-            ));
+            return Err(cli_failure_message(status.code(), &err));
         }
         return String::from_utf8(out).map_err(|_| "agy usage 输出不是有效 UTF-8".to_string());
     }
@@ -296,6 +369,34 @@ pub fn parse_usage_json(raw: &str, now: i64) -> Result<Vec<PoolSnapshot>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_failure_surfaces_proxy_error_as_transient() {
+        let stderr = b"Error: retrieving quota summary: failed to get load code assist response: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": proxyconnect tcp: dial tcp 127.0.0.1:7897: connectex: No connection could be made because the target machine actively refused it.\n";
+        let msg = cli_failure_message(Some(1), stderr);
+        assert!(msg.contains("退出码 1"));
+        assert!(msg.contains("proxyconnect"));
+        assert!(msg.contains("代理可能尚未启动"), "{msg}");
+        assert!(!msg.contains("1.5.22"), "网络错误不应误导为未安装/未登录：{msg}");
+        assert!(crate::providers::is_transient_network_error(&msg));
+    }
+
+    #[test]
+    fn cli_failure_without_stderr_keeps_login_hint() {
+        let msg = cli_failure_message(Some(1), b"");
+        assert!(msg.contains("退出码 1"));
+        assert!(msg.contains("1.5.22"));
+        assert!(!crate::providers::is_transient_network_error(&msg));
+    }
+
+    #[test]
+    fn cli_failure_stderr_is_redacted_and_single_line() {
+        let stderr = b"debug line\nError: request failed Authorization: Bearer abcdef123456\n";
+        let msg = cli_failure_message(Some(2), stderr);
+        assert!(msg.contains("Authorization:"));
+        assert!(!msg.contains("abcdef123456"), "{msg}");
+        assert!(!msg.contains("debug line"), "只保留最后一条非空行：{msg}");
+    }
 
     #[test]
     fn manual_empty_is_none() {
