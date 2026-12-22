@@ -1820,6 +1820,8 @@ mod tests {
         let state = AppState::new(Store::open_memory().unwrap());
         let mut s = Settings::default();
         s.codex_enabled = false;
+        // 机场额度依赖本机面板/Clash 配置：CI 上采集失败会留下 clash 的退避记录，干扰末尾的 backoff 断言
+        s.clash_quota_enabled = false;
         s.agy_mode = "cli".into();
         replace_settings(&state,s);
 
