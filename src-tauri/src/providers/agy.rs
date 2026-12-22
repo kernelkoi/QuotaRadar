@@ -31,13 +31,9 @@ fn summarize_stderr(stderr: &[u8]) -> String {
     out
 }
 
-/// 根据退出码与 stderr 生成可操作的错误信息：网络/代理不可达时明确提示，
-/// 而不是笼统让人怀疑没装或没登录 agy。
-fn cli_failure_message(code: Option<i32>, stderr: &[u8]) -> String {
-    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into());
-    let detail = summarize_stderr(stderr);
-    let lower = detail.to_ascii_lowercase();
-    let network_like = [
+/// 代理刚启动/节点切换时，连接可能在 TLS 握手阶段被直接关闭，Go 侧报 `EOF`。
+fn is_network_like(lower: &str) -> bool {
+    [
         "proxyconnect",
         "connection refused",
         "actively refused",
@@ -47,9 +43,24 @@ fn cli_failure_message(code: Option<i32>, stderr: &[u8]) -> String {
         "network is unreachable",
         "connection reset",
         "tls handshake timeout",
+        "unexpected eof",
+        ": eof",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "forcibly closed",
     ]
     .iter()
-    .any(|n| lower.contains(n));
+    .any(|n| lower.contains(n))
+}
+
+/// 根据退出码与 stderr 生成可操作的错误信息：网络/代理不可达时明确提示，
+/// 而不是笼统让人怀疑没装或没登录 agy。
+fn cli_failure_message(code: Option<i32>, stderr: &[u8]) -> String {
+    let code = code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into());
+    let detail = summarize_stderr(stderr);
+    let lower = detail.to_ascii_lowercase();
+    let network_like = is_network_like(&lower);
     let hint = if network_like {
         "无法连接网络或本机代理（代理可能尚未启动，稍后会自动重试）"
     } else {
@@ -119,6 +130,8 @@ pub fn manual_snapshot(m: &AgyManual, now: i64) -> Option<PoolSnapshot> {
         is_real: false,
         status: if all_expired { "stale".into() } else { "ok".into() },
         error: if all_expired { Some("手动填写的重置时间已过，请更新数据".into()) } else { None },
+        total_bytes: None,
+        used_bytes: None,
     })
 }
 
@@ -161,16 +174,46 @@ pub fn mock_snapshot(now: i64) -> Option<PoolSnapshot> {
         is_real: false,
         status: "ok".into(),
         error: None,
+        total_bytes: None,
+        used_bytes: None,
     })
 }
+
+/// 同一轮采集内对瞬时网络错误（EOF、连接被重置等）的重试次数与间隔：
+/// 代理/网络偶发抖动时在采集内部重试，避免单次抖动直接把界面翻成“采集失败”。
+const AGY_CLI_ATTEMPTS: u32 = 3;
+const AGY_CLI_RETRY_DELAY: Duration = Duration::from_millis(1500);
 
 /// 通过官方 Antigravity CLI 的只读命令 `agy usage --json` 采集真实额度。
 /// 使用 agy 自己的登录态，不读取/刷新凭证文件，不发模型推理请求。
 pub async fn collect_cli(now: i64) -> Result<Vec<PoolSnapshot>, String> {
-    let raw = tokio::time::timeout(AGY_CLI_TIMEOUT, run_usage_json())
-        .await
-        .map_err(|_| "读取 Antigravity 额度超时（agy usage 未在 45 秒内返回）".to_string())??;
-    parse_usage_json(&raw, now)
+    let timeout_msg = || "读取 Antigravity 额度超时（agy usage 未在 45 秒内返回）".to_string();
+    let deadline = tokio::time::Instant::now() + AGY_CLI_TIMEOUT;
+    let mut attempt: u32 = 1;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_msg());
+        }
+        let raw = match tokio::time::timeout(remaining, run_usage_json()).await {
+            Err(_) => return Err(timeout_msg()),
+            Ok(Ok(raw)) => raw,
+            Ok(Err(msg)) => {
+                let transient = crate::providers::is_transient_network_error(&msg);
+                let delay = AGY_CLI_RETRY_DELAY * attempt;
+                if transient
+                    && attempt < AGY_CLI_ATTEMPTS
+                    && tokio::time::Instant::now() + delay < deadline
+                {
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(msg);
+            }
+        };
+        return parse_usage_json(&raw, now);
+    }
 }
 
 fn cli_candidates() -> (Vec<String>, bool) {
@@ -357,6 +400,8 @@ pub fn parse_usage_json(raw: &str, now: i64) -> Result<Vec<PoolSnapshot>, String
             is_real: true,
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         });
     }
     if snapshots.is_empty() {
@@ -376,6 +421,16 @@ mod tests {
         let msg = cli_failure_message(Some(1), stderr);
         assert!(msg.contains("退出码 1"));
         assert!(msg.contains("proxyconnect"));
+        assert!(msg.contains("代理可能尚未启动"), "{msg}");
+        assert!(!msg.contains("1.5.22"), "网络错误不应误导为未安装/未登录：{msg}");
+        assert!(crate::providers::is_transient_network_error(&msg));
+    }
+
+    #[test]
+    fn cli_failure_surfaces_eof_as_transient() {
+        let stderr = b"Error: Eligibility check failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": EOF\n";
+        let msg = cli_failure_message(Some(1), stderr);
+        assert!(msg.contains("EOF"), "{msg}");
         assert!(msg.contains("代理可能尚未启动"), "{msg}");
         assert!(!msg.contains("1.5.22"), "网络错误不应误导为未安装/未登录：{msg}");
         assert!(crate::providers::is_transient_network_error(&msg));

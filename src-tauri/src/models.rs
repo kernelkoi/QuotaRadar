@@ -53,6 +53,12 @@ pub struct PoolSnapshot {
     /// ok | stale | error | unconfigured
     pub status: String,
     pub error: Option<String>,
+    /// 机场套餐总额度（字节）；仅机场额度池填写，其他平台为 None
+    #[serde(default)]
+    pub total_bytes: Option<i64>,
+    /// 机场套餐已用额度（字节）；仅机场额度池填写，其他平台为 None
+    #[serde(default)]
+    pub used_bytes: Option<i64>,
 }
 
 // 设置相关的结构体统一使用结构体级 serde(default)：以后新增字段时，旧库里缺少该字段的

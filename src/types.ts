@@ -34,6 +34,10 @@ export interface PoolSnapshot {
   is_real: boolean;
   status: string;
   error: string | null;
+  /** 机场套餐总额度（字节）；仅机场额度池有值 */
+  total_bytes: number | null;
+  /** 机场套餐已用额度（字节）；仅机场额度池有值 */
+  used_bytes: number | null;
 }
 
 export interface Phase {
@@ -165,6 +169,8 @@ export interface PoolView {
   windows: WindowView[];
   intel_alert: IntelItem | null;
   ratio_estimate: RatioEstimate | null;
+  /** 机场套餐今天已用的流量（字节）；仅机场额度池有值 */
+  today_used_bytes: number | null;
 }
 
 export interface ProviderRuntime {

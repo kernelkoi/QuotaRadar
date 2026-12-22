@@ -222,6 +222,8 @@ pub fn parse_rate_limits(raw: &Value, now: i64) -> Result<Vec<PoolSnapshot>, Str
             is_real: true,
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         });
     }
     if out.is_empty() {

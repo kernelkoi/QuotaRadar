@@ -485,6 +485,8 @@ mod tests {
             is_real: true,
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         }
     }
 

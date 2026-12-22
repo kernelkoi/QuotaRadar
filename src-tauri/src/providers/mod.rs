@@ -29,6 +29,12 @@ pub fn is_transient_network_error(msg: &str) -> bool {
         "network is unreachable",
         "connection reset",
         "tls handshake timeout",
+        "unexpected eof",
+        ": eof",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "forcibly closed",
         "无法连接网络或本机代理",
     ]
     .iter()
@@ -152,5 +158,12 @@ mod tests {
         ));
         assert!(!is_transient_network_error("agy usage 输出不是有效 JSON"));
         assert!(!is_transient_network_error("读取 Codex 额度超时（app-server 未在 25 秒内返回）"));
+        // 代理节点切换 / 刚启动时连接在握手阶段被关闭，Go 侧报 EOF
+        assert!(is_transient_network_error(
+            "agy usage 执行失败（退出码 1）：Error: Eligibility check failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist\": EOF；请确认已安装 agy ≥ 1.5.22 并已登录 Antigravity CLI"
+        ));
+        assert!(is_transient_network_error("Post \"https://example.com\": EOF"));
+        assert!(is_transient_network_error("Get \"https://example.com\": unexpected EOF"));
+        assert!(!is_transient_network_error("agy usage 执行失败（退出码 1）：invalid credentials"));
     }
 }

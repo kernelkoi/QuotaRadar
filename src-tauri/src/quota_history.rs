@@ -90,6 +90,35 @@ fn open_readonly(path: &PathBuf) -> Result<Connection, String> {
     .map_err(|e| format!("无法以只读方式打开 QuotaPilot 数据库：{e}"))
 }
 
+/// 只读读取 QuotaPilot 当前生效套餐周期的开始时间（秒级时间戳）。
+/// 仅用于推算机场额度的周期时长，供额度规划页计算周期进度与每日预算；不读取任何凭证。
+/// 仅当该周期的结束时间与当前重置时间一致（±120 秒）时才采用，避免把旧周期数据套到新周期上。
+pub fn active_cycle_start(resets_at: i64) -> Option<i64> {
+    let path = find_quotapilot_db()?;
+    let conn = open_readonly(&path).ok()?;
+    conn.query_row(
+        "SELECT started_at FROM plan_cycles WHERE is_active=1 AND ABS(ends_at - ?1) <= 120 ORDER BY id DESC LIMIT 1",
+        [resets_at],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .filter(|t| *t > 0)
+}
+
+/// 每日明细同步时记录的周期起始日期（北京时间 YYYY-MM-DD）→ 当天 0 点的时间戳。
+pub fn stored_cycle_start_ts(store: &Store) -> Option<i64> {
+    let raw = store.get_kv(CYCLE_KEY)?;
+    let meta: QuotaCycleMeta = serde_json::from_str(&raw).ok()?;
+    let mut parts = meta.start_date.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u8 = parts.next()?.parse().ok()?;
+    let d: u8 = parts.next()?.parse().ok()?;
+    let date = time::Date::from_calendar_date(y, time::Month::try_from(m).ok()?, d).ok()?;
+    Some(date.midnight().assume_utc().unix_timestamp() - 8 * 3600)
+}
+
 /// 经用户明确授权：只读解密 QuotaPilot 保存的机场面板凭据，仅在内存中用于请求。
 /// 不写日志、不入库、不回显。
 #[cfg(windows)]
@@ -532,6 +561,16 @@ pub fn sync_from_quotapilot(store: &Store) -> Result<usize, String> {
     Ok(n)
 }
 
+/// 机场套餐今天（本地日期）的已用流量（字节），来自已同步的每日明细缓存；没有今天的记录时返回 None。
+pub fn today_used_bytes(store: &Store) -> Option<i64> {
+    let today = fmt_local_date(crate::engine::now_ts());
+    store
+        .quota_daily_all()
+        .into_iter()
+        .find(|(date, _, _)| *date == today)
+        .map(|(_, up, down)| up.max(0) + down.max(0))
+}
+
 fn load_cycle(store: &Store) -> Option<QuotaCycleMeta> {
     store
         .get_kv(CYCLE_KEY)
@@ -679,5 +718,29 @@ mod tests {
         assert_eq!(v.used_bytes, 1500);
         assert_eq!(v.cycle_start, "2026-12-01");
         assert_eq!(v.cycle_end, "2027-01-04");
+    }
+
+    #[test]
+    fn today_used_bytes_reads_todays_daily_row() {
+        let store = Store::open_memory().unwrap();
+        assert_eq!(today_used_bytes(&store), None);
+        let today = fmt_local_date(crate::engine::now_ts());
+        store
+            .upsert_quota_daily(&[(today.clone(), 100, 250)], "panel", crate::engine::now_ts());
+        assert_eq!(today_used_bytes(&store), Some(350));
+    }
+
+    #[test]
+    fn stored_cycle_start_parses_shanghai_midnight() {
+        let store = Store::open_memory().unwrap();
+        store.set_kv(
+            CYCLE_KEY,
+            r#"{"plan_name":"测试套餐","total_bytes":10000,"start_date":"2026-12-01","end_date":"2027-01-04"}"#,
+        );
+        // 2026-12-01 00:00 北京时间 = 2026-11-30 16:00 UTC
+        assert_eq!(stored_cycle_start_ts(&store), Some(1_796_054_400));
+        store.set_kv(CYCLE_KEY, r#"{"plan_name":"测试套餐","start_date":"bad","end_date":""}"#);
+        assert_eq!(stored_cycle_start_ts(&store), None);
+        assert_eq!(stored_cycle_start_ts(&Store::open_memory().unwrap()), None);
     }
 }

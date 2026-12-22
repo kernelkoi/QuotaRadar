@@ -610,6 +610,8 @@ pub struct PoolView {
     pub intel_alert: Option<IntelItem>,
     /// 5 小时额度 ↔ 周额度的换算估算（仅真实采集、两个窗口都存在且样本足够时给出）
     pub ratio_estimate: Option<RatioEstimate>,
+    /// 机场套餐今天已用的流量（字节）；仅机场额度池有值
+    pub today_used_bytes: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -652,6 +654,34 @@ fn stale_after_secs_for(settings: &Settings, snap: &PoolSnapshot) -> i64 {
         24 * 3600
     } else {
         stale_after_secs(settings)
+    }
+}
+
+/// 机场套餐：由周期开始时间与重置时间推算窗口时长（分钟），供规划页计算周期进度、计划剩余与每日预算。
+/// 开始时间优先取 QuotaPilot 当前生效周期（只读），其次取每日明细同步记录的周期起始日期；
+/// 推算结果只用于展示与规划计算，不写回快照，避免影响采样分组与事件判定。
+fn clash_window_minutes(store: &Store, resets_at: i64) -> Option<i64> {
+    for start in [crate::quota_history::active_cycle_start(resets_at), crate::quota_history::stored_cycle_start_ts(store)]
+        .into_iter()
+        .flatten()
+    {
+        if start < resets_at {
+            let minutes = (resets_at - start) / 60;
+            // 合理周期范围：至少 1 天、最多 366 天，避免异常数据把规划曲线拉坏
+            if (1440..=366 * 1440).contains(&minutes) {
+                return Some(minutes);
+            }
+        }
+    }
+    None
+}
+
+/// 机场套餐窗口的有效时长：快照自带时长优先，缺失时按周期起止时间推算。
+fn effective_window_minutes(store: &Store, platform: &str, resets_at: Option<i64>, window_minutes: Option<i64>) -> Option<i64> {
+    match (window_minutes, resets_at) {
+        (Some(m), _) => Some(m),
+        (None, Some(r)) if platform == PLATFORM_CLASH => clash_window_minutes(store, r),
+        _ => None,
     }
 }
 
@@ -718,6 +748,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     let rt = state.runtime.lock().unwrap().clone();
     let mut pools_out: Vec<PoolView> = Vec::new();
     let recent_since = now - 24 * 3600;
+    let clash_today_used = crate::quota_history::today_used_bytes(&state.store);
 
     for snap in state.store.load_pool_snapshots() {
         // 平台被禁用时不展示
@@ -762,9 +793,10 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
                 Some(r) => active_plan_anchor(&state.store, &snap.platform, &snap.pool_id, &w.kind, r, now),
                 None => None,
             };
+            let eff_minutes = effective_window_minutes(&state.store, &snap.platform, w.resets_at, w.window_minutes);
             // 只取当前窗口内的采样估算近期速度，避免上一周期的采样污染斜率；
             // 重锚后只用锚点之后的采样，避免重置跳变把斜率带偏。
-            let since = planner::window_sample_since(recent_since, w.resets_at, w.window_minutes);
+            let since = planner::window_sample_since(recent_since, w.resets_at, eff_minutes);
             let pace_since = anchor.as_ref().map(|a| a.at.max(since)).unwrap_or(since);
             let samples = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, pace_since);
             let pts: Vec<SamplePoint> = samples
@@ -772,12 +804,14 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
                 .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
                 .collect();
             let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, now);
-            let eval = match (w.window_minutes, w.resets_at) {
+            let eval = match (eff_minutes, w.resets_at) {
                 (Some(m), Some(r)) => planner::eval_plan_with_anchor(&plan, m, r, w.remaining_percent, now, anchor.as_ref()),
                 _ => None,
             };
             let card_deadline = w.resets_at.and_then(|r| earliest_card_deadline(&snap, r, now));
-            windows_out.push(WindowView { window: w.clone(), eval, pace, plan: plan.clone(), anchor, card_deadline });
+            let mut win = w.clone();
+            win.window_minutes = eff_minutes;
+            windows_out.push(WindowView { window: win, eval, pace, plan: plan.clone(), anchor, card_deadline });
         }
         // 固定展示顺序：周额度在前，5 小时（短周期）在后
         windows_out.sort_by_key(|wv| window_order_rank(&wv.window));
@@ -798,6 +832,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             None
         };
 
+        let today_used_bytes = if snap.platform == PLATFORM_CLASH { clash_today_used } else { None };
         pools_out.push(PoolView {
             source_label: source_label(&snap.source).to_string(),
             snapshot: snap,
@@ -806,6 +841,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             windows: windows_out,
             intel_alert,
             ratio_estimate,
+            today_used_bytes,
         });
     }
     // 固定展示顺序：Codex 在前，Antigravity 在后
@@ -1040,19 +1076,20 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         Some(r) => active_plan_anchor(&state.store, &snap.platform, &snap.pool_id, &w.kind, r, now),
         None => None,
     };
-    let eval = match (w.window_minutes, w.resets_at) {
+    let eff_minutes = effective_window_minutes(&state.store, &snap.platform, w.resets_at, w.window_minutes);
+    let eval = match (eff_minutes, w.resets_at) {
         (Some(m), Some(r)) => planner::eval_plan_with_anchor(&plan, m, r, w.remaining_percent, now, anchor.as_ref()),
         _ => None,
     };
     // 只查询当前窗口内采样（最多回溯 60 天），避免每次读取整段历史；
     // 没有窗口时长的窗口（如机场套餐按到期时间展示）整周期都可能超过 24 小时，按保留期取
-    let sample_since = match (w.resets_at, w.window_minutes) {
+    let sample_since = match (w.resets_at, eff_minutes) {
         (Some(r), Some(m)) if m > 0 => (r - m * 60 - 120).max(now - 60 * 86400),
         (_, None) => now - 60 * 86400,
         _ => now - 24 * 3600,
     };
     let samples_all = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, sample_since);
-    let pace_since = planner::window_sample_since(now - 24 * 3600, w.resets_at, w.window_minutes);
+    let pace_since = planner::window_sample_since(now - 24 * 3600, w.resets_at, eff_minutes);
     let pace_since = anchor.as_ref().map(|a| a.at.max(pace_since)).unwrap_or(pace_since);
     let pts: Vec<SamplePoint> = samples_all
         .iter()
@@ -1061,7 +1098,7 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         .collect();
     let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, now);
 
-    let (curve, samples) = match (w.window_minutes, w.resets_at) {
+    let (curve, samples) = match (eff_minutes, w.resets_at) {
         (Some(mins), Some(resets)) => {
             // 当前窗口内的采样；Codex 短窗口的 resetsAt 每次采集会顺延，采样时间可能比窗口起点早几秒
             let start = resets - mins * 60;
@@ -1078,7 +1115,7 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         _ => (vec![], vec![]),
     };
 
-    let daily_budgets = match (w.window_minutes, w.resets_at) {
+    let daily_budgets = match (eff_minutes, w.resets_at) {
         (Some(m), Some(r)) => planner::daily_budgets_with_anchor(&plan, m, r, anchor.as_ref(), now),
         _ => vec![],
     };
@@ -1087,6 +1124,8 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         .store
         .list_pool_events(&snap.platform, &snap.pool_id, Some(w.kind.as_str()), 50);
 
+    let mut win = w.clone();
+    win.window_minutes = eff_minutes;
     Ok(PlannerView {
         now,
         platform: snap.platform.clone(),
@@ -1095,7 +1134,7 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
         source: snap.source.clone(),
         source_label: source_label(&snap.source).to_string(),
         is_real: snap.is_real,
-        window: w.clone(),
+        window: win,
         plan,
         eval,
         pace,
@@ -1153,7 +1192,8 @@ pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, windo
         .find(|w| w.kind == window_kind)
         .ok_or_else(|| "该额度池没有此窗口".to_string())?;
     let plan = state.plan_for(&settings, &snap.pool_id);
-    let since = now - history_span_secs(w.window_minutes);
+    let eff_minutes = effective_window_minutes(&state.store, &snap.platform, w.resets_at, w.window_minutes);
+    let since = now - history_span_secs(eff_minutes);
     let rows = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, since);
     let cycle_samples: Vec<planner::CycleSample> = rows
         .iter()
@@ -1165,7 +1205,7 @@ pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, windo
     let curves: Vec<Vec<CurvePoint>> = cycles
         .iter()
         .skip(cycles.len().saturating_sub(HISTORY_MAX_CYCLES))
-        .map(|c| match (c.resets_at, c.window_minutes) {
+        .map(|c| match (c.resets_at, c.window_minutes.or(eff_minutes)) {
             (Some(r), Some(m)) if m > 0 => plan_curve(&plan, r, m, None),
             _ => vec![],
         })
@@ -1178,7 +1218,7 @@ pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, windo
         source: snap.source.clone(),
         is_real: snap.is_real,
         window_kind: w.kind.clone(),
-        window_minutes: w.window_minutes,
+        window_minutes: eff_minutes,
         since,
         samples: rows.iter().map(planner_sample).collect(),
         curves,
@@ -1277,6 +1317,8 @@ mod tests {
             is_real: true,
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         };
         // 上一周期采样（resets_at 不同）不应混入当前周期
         state.store.save_pool_snapshot(&clash_snap(now - 2 * 3600, 10.0, old_reset));
@@ -1292,6 +1334,51 @@ mod tests {
         let times: Vec<i64> = pv.samples.iter().map(|s| s.captured_at).collect();
         assert_eq!(times, vec![now - 36 * 3600, now - 3600, now]);
         assert_eq!(pv.samples[0].remaining_percent, 70.0);
+    }
+
+    #[test]
+    fn clash_planner_uses_cycle_start_for_planning() {
+        let state = AppState::new(Store::open_memory().unwrap());
+        let now = now_ts();
+        let resets = now + 5 * 86400;
+        // 周期起始日期取重置前 10 天（北京时间），由每日明细同步记录的周期元数据推算窗口时长
+        let start_ts = resets - 10 * 86400;
+        let d = time::OffsetDateTime::from_unix_timestamp(start_ts + 8 * 3600).unwrap();
+        let start_date = format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day());
+        state.store.set_kv(
+            "quota_history_cycle",
+            &format!(r#"{{"plan_name":"测试","total_bytes":100,"start_date":"{start_date}","end_date":""}}"#),
+        );
+        state.store.save_pool_snapshot(&PoolSnapshot {
+            platform: "clash".into(),
+            pool_id: "clash:test".into(),
+            pool_label: "测试机场 · 机场额度".into(),
+            plan_type: Some("订阅套餐".into()),
+            account_hint: None,
+            windows: vec![QuotaWindow {
+                kind: "billing".into(),
+                label: "本周期流量额度".into(),
+                used_percent: 60.0,
+                remaining_percent: 40.0,
+                window_minutes: None,
+                resets_at: Some(resets),
+            }],
+            reset_credits: None,
+            captured_at: now,
+            source: "clash-panel".into(),
+            is_real: true,
+            status: "ok".into(),
+            error: None,
+            total_bytes: Some(200 * 1024 * 1024 * 1024),
+            used_bytes: Some(120 * 1024 * 1024 * 1024),
+        });
+        let pv = build_planner_view(&state, "clash", "clash:test", "billing").unwrap();
+        assert!(pv.window.window_minutes.unwrap() > 9 * 1440);
+        assert!(pv.eval.is_some(), "知道周期起始时间后机场套餐参与规划");
+        assert!(!pv.curve.is_empty());
+        assert!(!pv.daily_budgets.is_empty());
+        let d = build_dashboard(&state);
+        assert!(d.pools[0].windows[0].eval.is_some());
     }
 
     #[test]
@@ -1334,6 +1421,8 @@ mod tests {
             is_real: source != "manual",
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         }
     }
 
@@ -1391,6 +1480,8 @@ mod tests {
             is_real: true,
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         }
     }
 
@@ -1455,6 +1546,8 @@ mod tests {
             is_real: true,
             status: "ok".into(),
             error: None,
+            total_bytes: None,
+            used_bytes: None,
         }
     }
 

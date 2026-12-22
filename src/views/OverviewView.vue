@@ -5,7 +5,8 @@ import ProgressBar from '../components/ProgressBar.vue';
 import Icon from '../components/Icon.vue';
 import IntelAlert from '../components/IntelAlert.vue';
 import { fmtBeijingShort, statusLabel, statusHint } from '../format';
-import { barPlan, barTone, deviationText, pctNumber, ratioPctText, ratioTooltip, resetText, sourceShort, sourceTone, statusTone } from '../present';
+import { barPlan, barTone, clashDailyAvg, clashDailyTooltip, clashPerDayParts, clashTodayLabel, clashUsedLabel, deviationText, fmtQuotaBytes, pctNumber, ratioPctText, ratioTooltip, resetText, sourceShort, sourceTone, statusTone } from '../present';
+import type { PoolView } from '../types';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
 const emit = defineEmits<{
@@ -17,6 +18,10 @@ const emit = defineEmits<{
 
 const pools = computed(() => props.dashboard.pools);
 const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'error_stale' || p.data_status === 'stale'));
+/** 机场额度池的当天平均可用额度与已用占比（其他平台返回 null） */
+function clashOf(pool: PoolView) {
+  return clashDailyAvg(pool, props.now);
+}
 </script>
 
 <template>
@@ -83,7 +88,18 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
               </span>
             </span>
 
+            <!-- 机场套餐：进度条按已用额度占套餐总额填充，并标注已用流量 -->
+            <template v-if="pool.snapshot.platform === 'clash' && clashOf(pool)">
+              <ProgressBar
+                :remaining="clashOf(pool)!.usedPct"
+                :plan="null"
+                tone="muted"
+                :label="clashUsedLabel(clashOf(pool)!)"
+              />
+              <span class="w-used">{{ clashUsedLabel(clashOf(pool)!) }}</span>
+            </template>
             <ProgressBar
+              v-else
               :remaining="wv.window.remaining_percent"
               :plan="barPlan(wv)"
               :tone="barTone(wv)"
@@ -109,6 +125,37 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
               </template>
             </span>
           </button>
+
+          <!-- 机场套餐：右侧列展示当天平均可用额度（剩余 ÷ 剩余天数）与已用占比 -->
+          <div
+            v-if="pool.snapshot.platform === 'clash' && clashOf(pool)"
+            class="window clash-stat"
+            :title="clashDailyTooltip(clashOf(pool)!)"
+          >
+            <span class="w-head">
+              <span class="w-label">当天平均可用</span>
+            </span>
+            <span class="w-num-row">
+              <span class="w-num">
+                {{ clashPerDayParts(clashOf(pool)!).value }}<span class="w-unit">{{ clashPerDayParts(clashOf(pool)!).unit }}</span>
+              </span>
+            </span>
+            <!-- 今日已用占当天平均可用：状态条按占比填充 -->
+            <ProgressBar
+              v-if="clashOf(pool)!.todayPct !== null"
+              :remaining="clashOf(pool)!.todayPct!"
+              :plan="null"
+              tone="muted"
+              :label="clashTodayLabel(clashOf(pool)!)"
+            />
+            <span class="w-meta">
+              <template v-if="clashOf(pool)!.todayUsedBytes !== null">
+                <span class="fact">{{ clashTodayLabel(clashOf(pool)!) }}</span>
+                <span class="fact">今日剩余 {{ fmtQuotaBytes(clashOf(pool)!.todayRemainingBytes!) }}</span>
+              </template>
+              <span v-else class="fact muted">今日已用 —（暂无今日明细）</span>
+            </span>
+          </div>
         </div>
       </section>
     </div>

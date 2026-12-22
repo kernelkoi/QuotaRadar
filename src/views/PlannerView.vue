@@ -4,6 +4,7 @@ import type { Dashboard, HistoryView, MultiSeries, PlannerView, PoolView } from 
 import { api } from '../api';
 import LineChart from '../components/LineChart.vue';
 import MultiLineChart from '../components/MultiLineChart.vue';
+import ProgressBar from '../components/ProgressBar.vue';
 import {
   fmtShortDateTime,
   fmtDateTime,
@@ -17,6 +18,7 @@ import {
   fmtDateWithWeekday,
 } from '../format';
 import { isShortWindow, sourceShort, sourceShortOf, sourceToneOf, statusTone } from '../present';
+import { clashDailyAvg, clashPerDayParts, clashTodayLabel, clashTodayStatus, clashUsedLabel, fmtQuotaBytes, fmtQuotaTotal } from '../present';
 import { daysModeLabel, gapThresholdSec, normalizeChartMode, plannerWindowStart, sortByCaptured, summarizeByDay } from '../components/chartMath';
 import type { ChartMode } from '../components/chartMath';
 
@@ -175,6 +177,14 @@ watch(
 function findPool(id: string) {
   return props.dashboard.pools.find((p) => p.snapshot.pool_id === id);
 }
+
+// 机场套餐：规划页按「当天口径」展示（套餐已用、当天平均可用、今日已用 / 剩余）
+function clashTodayOf(pool: PoolView | undefined) {
+  return pool && pool.snapshot.platform === 'clash' ? clashDailyAvg(pool, props.now) : null;
+}
+const selectedPool = computed(() => (poolId.value === ALL ? undefined : findPool(poolId.value)));
+const clashToday = computed(() => clashTodayOf(selectedPool.value));
+const isBilling = computed(() => windowKind.value === 'billing');
 
 function windowStartOf(v: PlannerView | null | undefined): number | null {
   if (!v) return null;
@@ -466,7 +476,16 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
             <div class="table-scroll">
               <table class="data-table pool-summary-table">
                 <thead>
-                  <tr>
+                  <tr v-if="isBilling">
+                    <th>额度池</th>
+                    <th>套餐已用</th>
+                    <th>当天平均可用</th>
+                    <th>今日已用</th>
+                    <th>今日剩余</th>
+                    <th>状态</th>
+                    <th>重置时间</th>
+                  </tr>
+                  <tr v-else>
                     <th>额度池</th>
                     <th>实际剩余</th>
                     <th class="hide-md">计划剩余</th>
@@ -489,7 +508,36 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                       <span class="series-name">{{ e.pool.snapshot.pool_label }}</span>
                       <span v-if="e.view" class="muted"> · {{ e.view.window.label }}</span>
                     </td>
-                    <template v-if="e.view">
+                    <template v-if="e.view && isBilling && clashTodayOf(e.pool)">
+                      <td>
+                        <b>{{ clashTodayOf(e.pool)!.usedPct.toFixed(1) }}%</b>
+                        <div class="cell-sub muted">已用 {{ fmtQuotaBytes(clashTodayOf(e.pool)!.usedBytes) }} / {{ fmtQuotaTotal(clashTodayOf(e.pool)!.totalBytes) }}</div>
+                      </td>
+                      <td>
+                        <b>{{ clashPerDayParts(clashTodayOf(e.pool)!).value }} {{ clashPerDayParts(clashTodayOf(e.pool)!).unit }}</b>
+                        <div class="cell-sub muted">剩余 {{ fmtQuotaBytes(clashTodayOf(e.pool)!.remainingBytes) }} ÷ {{ clashTodayOf(e.pool)!.daysLeft.toFixed(1) }} 天</div>
+                      </td>
+                      <td>
+                        <template v-if="clashTodayOf(e.pool)!.todayUsedBytes !== null">
+                          <b>{{ fmtQuotaBytes(clashTodayOf(e.pool)!.todayUsedBytes!) }}</b>
+                          <div v-if="clashTodayOf(e.pool)!.todayPct !== null" class="cell-sub muted">占当天平均 {{ clashTodayOf(e.pool)!.todayPct!.toFixed(1) }}%</div>
+                        </template>
+                        <span v-else class="muted">—</span>
+                      </td>
+                      <td>
+                        <template v-if="clashTodayOf(e.pool)!.todayRemainingBytes !== null">
+                          <b>{{ fmtQuotaBytes(clashTodayOf(e.pool)!.todayRemainingBytes!) }}</b>
+                        </template>
+                        <span v-else class="muted">—</span>
+                      </td>
+                      <td>
+                        <span class="status" :class="clashTodayStatus(clashTodayOf(e.pool)!).tone" :title="clashTodayLabel(clashTodayOf(e.pool)!)">
+                          <i class="dot"></i>{{ clashTodayStatus(clashTodayOf(e.pool)!).label }}
+                        </span>
+                      </td>
+                      <td class="muted">{{ resetsOf(e.view) }}</td>
+                    </template>
+                    <template v-else-if="e.view">
                       <td><b>{{ pctOf(e.view) }}</b></td>
                       <td class="hide-md">{{ planOf(e.view) }}</td>
                       <td>{{ devOf(e.view) }}</td>
@@ -502,7 +550,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                       </td>
                       <td class="hide-md muted">{{ resetsOf(e.view) }}</td>
                     </template>
-                    <td v-else colspan="7" class="muted">{{ e.error ?? '暂无法规划该额度池' }}</td>
+                    <td v-else :colspan="isBilling ? 6 : 7" class="muted">{{ e.error ?? '暂无法规划该额度池' }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -512,43 +560,88 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
       </template>
 
       <template v-else-if="view">
-        <!-- 摘要 -->
-        <div class="metrics metrics-5">
-          <div class="metric">
-            <div class="k">实际剩余</div>
-            <div class="v">{{ fmtPct(view.window.remaining_percent, 1) }}</div>
-            <div class="s">{{ view.window.label }}</div>
+        <!-- 摘要：机场套餐按当天口径展示，其余平台按周期规划口径 -->
+        <template v-if="clashToday">
+          <div class="metrics metrics-5">
+            <div class="metric">
+              <div class="k">套餐已用</div>
+              <div class="v">{{ clashToday.usedPct.toFixed(1) }}%</div>
+              <div class="s">已用 {{ fmtQuotaBytes(clashToday.usedBytes) }} / {{ fmtQuotaTotal(clashToday.totalBytes) }}</div>
+              <ProgressBar :remaining="clashToday.usedPct" :plan="null" tone="muted" :label="clashUsedLabel(clashToday)" />
+            </div>
+            <div class="metric">
+              <div class="k">当天平均可用</div>
+              <div class="v">{{ clashPerDayParts(clashToday).value }} {{ clashPerDayParts(clashToday).unit }}</div>
+              <div class="s">剩余 {{ fmtQuotaBytes(clashToday.remainingBytes) }} ÷ 剩余 {{ clashToday.daysLeft.toFixed(1) }} 天</div>
+            </div>
+            <div class="metric">
+              <div class="k">今日已用</div>
+              <div class="v">{{ clashToday.todayUsedBytes !== null ? fmtQuotaBytes(clashToday.todayUsedBytes) : '—' }}</div>
+              <div class="s">{{ clashToday.todayPct !== null ? `占当天平均 ${clashToday.todayPct.toFixed(1)}%` : '暂无今日明细' }}</div>
+              <ProgressBar
+                v-if="clashToday.todayPct !== null"
+                :remaining="clashToday.todayPct"
+                :plan="null"
+                tone="muted"
+                :label="clashTodayLabel(clashToday)"
+              />
+            </div>
+            <div class="metric">
+              <div class="k">今日剩余</div>
+              <div class="v">{{ clashToday.todayRemainingBytes !== null ? fmtQuotaBytes(clashToday.todayRemainingBytes) : '—' }}</div>
+              <div class="s">当天平均可用 − 今日已用</div>
+            </div>
+            <div class="metric">
+              <div class="k">重置时间</div>
+              <div class="v">{{ view.window.resets_at ? fmtShortDateTime(view.window.resets_at) : '未知' }}</div>
+              <div class="s">{{ clashToday.daysLeft.toFixed(1) }} 天后重置 · {{ view.window.label }}</div>
+            </div>
           </div>
-          <div class="metric">
-            <div class="k">计划剩余</div>
-            <div class="v">{{ view.eval ? fmtPct(view.eval.plan_remaining, 1) : '—' }}</div>
-            <div class="s">{{ view.eval ? (view.plan.temp_boost ? '临时加速消耗' : '按计划曲线') : '缺少重置时间' }}</div>
+          <div class="hint-line">
+            <span class="status" :class="clashTodayStatus(clashToday).tone" :title="clashTodayLabel(clashToday)">
+              <i class="dot"></i>{{ clashTodayStatus(clashToday).label }}
+            </span>
+            <span>当天口径：今日已用来自机场面板每日明细；当天平均可用 = 剩余额度 ÷ 剩余天数，用于估算到期前每天可用额度。</span>
           </div>
-          <div class="metric">
-            <div class="k">偏差（实际 − 计划）</div>
-            <div class="v">{{ view.eval ? `${fmtSigned(view.eval.deviation)} pp` : '—' }}</div>
-            <div class="s">{{ view.eval ? statusLabel(view.eval.status) : '—' }}</div>
+        </template>
+        <template v-else>
+          <div class="metrics metrics-5">
+            <div class="metric">
+              <div class="k">实际剩余</div>
+              <div class="v">{{ fmtPct(view.window.remaining_percent, 1) }}</div>
+              <div class="s">{{ view.window.label }}</div>
+            </div>
+            <div class="metric">
+              <div class="k">计划剩余</div>
+              <div class="v">{{ view.eval ? fmtPct(view.eval.plan_remaining, 1) : '—' }}</div>
+              <div class="s">{{ view.eval ? (view.plan.temp_boost ? '临时加速消耗' : '按计划曲线') : '缺少重置时间' }}</div>
+            </div>
+            <div class="metric">
+              <div class="k">偏差（实际 − 计划）</div>
+              <div class="v">{{ view.eval ? `${fmtSigned(view.eval.deviation)} pp` : '—' }}</div>
+              <div class="s">{{ view.eval ? statusLabel(view.eval.status) : '—' }}</div>
+            </div>
+            <div class="metric">
+              <div class="k">周期进度</div>
+              <div class="v">{{ view.eval ? fmtPct(view.eval.progress * 100, 1) : '—' }}</div>
+              <div class="s" v-if="view.eval && isShortWindow(view.window.window_minutes)">已过 {{ (view.eval.elapsed_days * 24).toFixed(1) }} 小时 / {{ Math.round((view.window.window_minutes ?? 0) / 60) }} 小时</div>
+              <div class="s" v-else-if="view.eval">第 {{ view.eval.day_index }} 天 / 共 {{ Math.ceil(view.eval.total_days) }} 天 · 已过 {{ view.eval.elapsed_days.toFixed(2) }} 天</div>
+              <div class="s" v-if="view.eval?.anchored">计划已重算 · 截止 {{ fmtShortDateTime(view.eval.plan_deadline) }}<template v-if="view.eval.anchor_remaining !== null"> · 基线 {{ fmtPct(view.eval.anchor_remaining!, 1) }}</template></div>
+              <div class="s" v-else>—</div>
+            </div>
+            <div class="metric">
+              <div class="k">{{ isShortWindow(view.window.window_minutes) ? '本窗口剩余建议可用' : '今日剩余建议可用' }}</div>
+              <div class="v">{{ view.eval ? fmtPct(view.eval.today_budget, 1) : '—' }}</div>
+              <div class="s">重置 {{ fmtShortDateTime(view.window.resets_at) }}</div>
+            </div>
           </div>
-          <div class="metric">
-            <div class="k">周期进度</div>
-            <div class="v">{{ view.eval ? fmtPct(view.eval.progress * 100, 1) : '—' }}</div>
-            <div class="s" v-if="view.eval && isShortWindow(view.window.window_minutes)">已过 {{ (view.eval.elapsed_days * 24).toFixed(1) }} 小时 / {{ Math.round((view.window.window_minutes ?? 0) / 60) }} 小时</div>
-            <div class="s" v-else-if="view.eval">第 {{ view.eval.day_index }} 天 / 共 {{ Math.ceil(view.eval.total_days) }} 天 · 已过 {{ view.eval.elapsed_days.toFixed(2) }} 天</div>
-            <div class="s" v-if="view.eval?.anchored">计划已重算 · 截止 {{ fmtShortDateTime(view.eval.plan_deadline) }}<template v-if="view.eval.anchor_remaining !== null"> · 基线 {{ fmtPct(view.eval.anchor_remaining!, 1) }}</template></div>
-            <div class="s" v-else>—</div>
+          <div v-if="view.eval" class="hint-line">
+            <span class="status" :class="statusTone(view.eval.status)">
+              <i class="dot"></i>{{ statusLabel(view.eval.status) }}
+            </span>
+            <span>{{ statusHint(view.eval.status, view.eval) }}；周期进度按实际重置时间换算，而非星期或自然日。</span>
           </div>
-          <div class="metric">
-            <div class="k">{{ isShortWindow(view.window.window_minutes) ? '本窗口剩余建议可用' : '今日剩余建议可用' }}</div>
-            <div class="v">{{ view.eval ? fmtPct(view.eval.today_budget, 1) : '—' }}</div>
-            <div class="s">重置 {{ fmtShortDateTime(view.window.resets_at) }}</div>
-          </div>
-        </div>
-        <div v-if="view.eval" class="hint-line">
-          <span class="status" :class="statusTone(view.eval.status)">
-            <i class="dot"></i>{{ statusLabel(view.eval.status) }}
-          </span>
-          <span>{{ statusHint(view.eval.status, view.eval) }}；周期进度按实际重置时间换算，而非星期或自然日。</span>
-        </div>
+        </template>
 
         <!-- 曲线 -->
         <section class="section">

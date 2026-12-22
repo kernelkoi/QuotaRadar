@@ -113,6 +113,8 @@ fn snapshot_from(profiles: &ProfilesFile, now: i64) -> Option<PoolSnapshot> {
         is_real: true,
         status: "ok".into(),
         error: None,
+        total_bytes: Some(total),
+        used_bytes: Some(used),
         // 额外字段：已用/总额（字节），供前端显示 GB，不参与百分比规划
     })
     .map(|mut snap| {
@@ -177,6 +179,8 @@ fn snapshot_from_panel(sub: &PanelSubscribe, uid: Option<&str>, now: i64) -> Opt
         is_real: true,
         status: "ok".into(),
         error: None,
+        total_bytes: Some(total),
+        used_bytes: Some(used),
     })
 }
 
@@ -309,6 +313,8 @@ items:
         assert!((w.used_percent - 52.53).abs() < 0.1, "used={}", w.used_percent);
         assert_eq!(w.resets_at, Some(1799023833));
         assert_eq!(snap.captured_at, 1800000000);
+        assert!(snap.total_bytes.unwrap() > 0);
+        assert!(snap.used_bytes.unwrap() > 0);
     }
 
     #[test]
@@ -342,6 +348,9 @@ items:
         assert_eq!(snap.account_hint.as_deref(), Some("100.00 / 200.00 GB"));
         assert!((snap.windows[0].used_percent - 50.0).abs() < 0.01);
         assert_eq!(snap.windows[0].resets_at, Some(1800000000));
+        // 结构化字节数供总览卡片计算当天平均可用额度
+        assert_eq!(snap.total_bytes, Some(200 * 1024 * 1024 * 1024));
+        assert_eq!(snap.used_bytes, Some(100 * 1024 * 1024 * 1024));
     }
 
     #[test]
