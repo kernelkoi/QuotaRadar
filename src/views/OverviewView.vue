@@ -5,7 +5,7 @@ import ProgressBar from '../components/ProgressBar.vue';
 import Icon from '../components/Icon.vue';
 import IntelAlert from '../components/IntelAlert.vue';
 import { fmtBeijingShort, statusLabel, statusHint } from '../format';
-import { barPlan, barTone, clashDailyAvg, clashDailyTooltip, clashPerDayParts, clashTodayLabel, clashUsedLabel, deviationText, fmtQuotaBytes, pctNumber, ratioPctText, ratioTooltip, resetText, sourceShort, sourceTone, statusTone } from '../present';
+import { barPlan, barTone, clashDailyAvg, clashDailyTooltip, clashIdealDelta, clashIdealTooltip, clashPerDayParts, clashTodayDelta, clashTodayLabel, clashUsedLabel, deviationText, pctNumber, ratioPctText, ratioTooltip, resetText, sourceShort, sourceTone, statusTone } from '../present';
 import type { PoolView } from '../types';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
@@ -21,6 +21,10 @@ const hasErrors = computed(() => pools.value.some((p) => p.data_status === 'erro
 /** 机场额度池的当天平均可用额度与已用占比（其他平台返回 null） */
 function clashOf(pool: PoolView) {
   return clashDailyAvg(pool, props.now);
+}
+/** 机场额度池的累计差额：理想累计已用 − 实际已用（正数表示还可以多用） */
+function clashIdealOf(pool: PoolView) {
+  return clashIdealDelta(pool, props.now);
 }
 </script>
 
@@ -85,6 +89,15 @@ function clashOf(pool: PoolView) {
               >
                 <span class="w-ratio-label">1 个完整 5 小时额度</span>
                 <span class="w-ratio-val">≈ {{ ratioPctText(pool.ratio_estimate) }} 周额度</span>
+              </span>
+              <!-- 机场套餐：累计口径的理想使用差额（理想已用 − 实际已用） -->
+              <span
+                v-else-if="clashIdealOf(pool)"
+                class="w-ratio"
+                :title="clashIdealTooltip(clashIdealOf(pool)!)"
+              >
+                <span class="w-ratio-label">较理想累计</span>
+                <span class="w-ratio-val" :class="`tone-${clashIdealOf(pool)!.tone}`">{{ clashIdealOf(pool)!.text }}</span>
               </span>
             </span>
 
@@ -151,7 +164,7 @@ function clashOf(pool: PoolView) {
             <span class="w-meta">
               <template v-if="clashOf(pool)!.todayUsedBytes !== null">
                 <span class="fact">{{ clashTodayLabel(clashOf(pool)!) }}</span>
-                <span class="fact">今日剩余 {{ fmtQuotaBytes(clashOf(pool)!.todayRemainingBytes!) }}</span>
+                <span v-if="clashTodayDelta(clashOf(pool)!)" class="fact" :class="{ over: clashTodayDelta(clashOf(pool)!)!.over }">{{ clashTodayDelta(clashOf(pool)!)!.text }}</span>
               </template>
               <span v-else class="fact muted">今日已用 —（暂无今日明细）</span>
             </span>

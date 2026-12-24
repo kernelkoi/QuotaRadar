@@ -212,3 +212,61 @@ export function clashPerDayParts(c: ClashDailyAvg): { value: string; unit: strin
 export function clashDailyTooltip(c: ClashDailyAvg): string {
   return `剩余 ${fmtQuotaBytes(c.remainingBytes)} ÷ 剩余 ${c.daysLeft.toFixed(1)} 天，按到期前每天平均可用估算`;
 }
+
+/** 机场套餐今日差额：当天平均可用 − 今日已用；正数为今日剩余，负数为今日超支 */
+export interface ClashTodayDelta {
+  bytes: number;
+  over: boolean;
+  text: string;
+}
+
+export function clashTodayDelta(c: ClashDailyAvg): ClashTodayDelta | null {
+  if (c.todayUsedBytes === null) return null;
+  const diff = c.perDayBytes - c.todayUsedBytes;
+  const over = diff < -0.5 * 1024 ** 2;
+  const bytes = Math.abs(diff);
+  return { bytes, over, text: over ? `今日超支 ${fmtQuotaBytes(bytes)}` : `今日剩余 ${fmtQuotaBytes(bytes)}` };
+}
+
+/** 机场套餐累计差额：理想累计已用 − 实际已用；正数表示还可以多用，负数表示已超出理想 */
+export interface ClashIdealDelta {
+  progressPct: number;
+  idealUsedBytes: number;
+  actualUsedBytes: number;
+  deltaBytes: number;
+  tone: 'ok' | 'warn' | 'muted';
+  text: string;
+}
+
+export function clashIdealDelta(pool: PoolView, now: number): ClashIdealDelta | null {
+  const s = pool.snapshot;
+  if (s.platform !== 'clash') return null;
+  const total = s.total_bytes;
+  const used = s.used_bytes;
+  if (total === null || total === undefined || used === null || used === undefined || total <= 0) return null;
+  const w = pool.windows[0]?.window;
+  const resetsAt = w?.resets_at ?? null;
+  const minutes = w?.window_minutes ?? null;
+  if (!resetsAt || !minutes || minutes <= 0) return null;
+  const start = resetsAt - minutes * 60;
+  if (now < start || now >= resetsAt) return null;
+  const progress = (now - start) / (resetsAt - start);
+  const idealUsed = total * Math.max(0, Math.min(1, progress));
+  const delta = idealUsed - used;
+  const near = Math.abs(delta) < 0.5 * 1024 ** 2;
+  const tone = near ? 'muted' : delta > 0 ? 'ok' : 'warn';
+  const text = near ? '与理想持平' : delta > 0 ? `还可以多用 ${fmtQuotaBytes(delta)}` : `已多用 ${fmtQuotaBytes(-delta)}`;
+  return {
+    progressPct: progress * 100,
+    idealUsedBytes: idealUsed,
+    actualUsedBytes: used,
+    deltaBytes: delta,
+    tone,
+    text,
+  };
+}
+
+/** 累计差额悬停说明：计算口径与正负含义 */
+export function clashIdealTooltip(d: ClashIdealDelta): string {
+  return `理想已用 ${fmtQuotaBytes(d.idealUsedBytes)}（周期进度 ${d.progressPct.toFixed(1)}%）− 实际已用 ${fmtQuotaBytes(d.actualUsedBytes)}；正数为还可以多用，负数为已超出理想`;
+}

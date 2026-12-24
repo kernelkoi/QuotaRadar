@@ -1115,6 +1115,15 @@ code {
   color: var(--text2);
   font-variant-numeric: tabular-nums;
 }
+.w-ratio-val.tone-ok {
+  color: var(--ok);
+}
+.w-ratio-val.tone-warn {
+  color: var(--warn);
+}
+.w-ratio-val.tone-muted {
+  color: var(--text3);
+}
 /* 机场套餐：右侧展示当天平均可用与已用占比，不可点击 */
 .clash-stat {
   cursor: default;
@@ -1227,6 +1236,9 @@ code {
 }
 .w-meta .fact.boost {
   color: var(--warn);
+}
+.w-meta .fact.over {
+  color: var(--err);
 }
 .w-meta .fact.reset-at {
   color: var(--text3);
