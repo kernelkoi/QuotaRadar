@@ -5,7 +5,10 @@ import {
   barTone,
   clashDailyAvg,
   clashDailyTooltip,
+  clashIdealDelta,
+  clashIdealTooltip,
   clashPerDayParts,
+  clashTodayDelta,
   clashTodayLabel,
   clashTodayStatus,
   clashUsedLabel,
@@ -213,6 +216,93 @@ test('ratioMainText / ratioBasisText：换算文案与估算依据', () => {
   const ranged = { ...est, last_at: NOW - 86400 + 3600, cycle_min_ratio: 0.217, cycle_max_ratio: 0.387 };
   assert.equal(ratioBasisText(ranged), '按本机 1 天历史采样估算 · 各 5 小时周期 21.7%–38.7%');
   assert.equal(ratioTooltip(ranged), '按本机 1 天历史采样估算 · 约 6.4 个/周 · 各 5 小时周期 21.7%–38.7%');
+});
+
+test('clashTodayDelta：今日剩余 / 今日超支带符号，无今日明细返回 null', () => {
+  const GB = 1024 ** 3;
+  const base = {
+    perDayBytes: 17 * GB,
+    remainingBytes: 60 * GB,
+    totalBytes: 100 * GB,
+    usedBytes: 40 * GB,
+    daysLeft: 3.5,
+    usedPct: 40,
+    todayUsedBytes: 5 * GB,
+    todayPct: (5 / 17) * 100,
+    todayRemainingBytes: 12 * GB,
+  };
+  assert.deepEqual(clashTodayDelta(base), { bytes: 12 * GB, over: false, text: '今日剩余 12.0 GB' });
+  assert.deepEqual(
+    clashTodayDelta({ ...base, todayUsedBytes: 20 * GB, todayPct: (20 / 17) * 100, todayRemainingBytes: 0 }),
+    { bytes: 3 * GB, over: true, text: '今日超支 3.00 GB' }
+  );
+  assert.equal(clashTodayDelta({ ...base, todayUsedBytes: null, todayPct: null, todayRemainingBytes: null }), null);
+});
+
+test('clashIdealDelta：理想累计已用 − 实际已用，正数还可以多用、负数已多用', () => {
+  const GB = 1024 ** 3;
+  const DAY = 86400;
+  const NOW = 1_800_000_000;
+  // 周期 10 天，已过 30%（3 天），总额 100 GB → 理想已用 30 GB
+  const resetsAt = NOW + 7 * DAY;
+  const pool = (used: number, opts: { minutes?: number | null; resetsAt?: number | null; platform?: string } = {}): PoolView => {
+    const p = poolOf('clash-panel', 'live');
+    return {
+      ...p,
+      snapshot: {
+        ...p.snapshot,
+        platform: opts.platform ?? 'clash',
+        total_bytes: 100 * GB,
+        used_bytes: used,
+        windows: [
+          {
+            kind: 'billing',
+            label: '套餐额度',
+            used_percent: 0,
+            remaining_percent: 0,
+            window_minutes: opts.minutes === undefined ? 10 * 1440 : opts.minutes,
+            resets_at: opts.resetsAt === undefined ? resetsAt : opts.resetsAt,
+          },
+        ],
+      },
+      windows: [
+        {
+          ...(p.windows[0] ?? ({} as WindowView)),
+          window: {
+            kind: 'billing',
+            label: '套餐额度',
+            used_percent: 0,
+            remaining_percent: 0,
+            window_minutes: opts.minutes === undefined ? 10 * 1440 : opts.minutes,
+            resets_at: opts.resetsAt === undefined ? resetsAt : opts.resetsAt,
+          },
+        } as WindowView,
+      ],
+    };
+  };
+  // 实际已用 20 GB < 理想 30 GB → 还可以多用 10 GB
+  const saved = clashIdealDelta(pool(20 * GB), NOW);
+  assert.ok(saved);
+  assert.equal(saved!.text, '还可以多用 10.0 GB');
+  assert.equal(saved!.tone, 'ok');
+  assert.ok(Math.abs(saved!.idealUsedBytes / GB - 30) < 1e-6);
+  assert.ok(Math.abs(saved!.progressPct - 30) < 1e-6);
+  assert.equal(
+    clashIdealTooltip(saved!),
+    '理想已用 30.0 GB（周期进度 30.0%）− 实际已用 20.0 GB；正数为还可以多用，负数为已超出理想'
+  );
+  // 实际已用 40 GB > 理想 30 GB → 已多用 10 GB
+  const over = clashIdealDelta(pool(40 * GB), NOW);
+  assert.equal(over!.text, '已多用 10.0 GB');
+  assert.equal(over!.tone, 'warn');
+  // 实际已用恰好等于理想已用 → 持平
+  const flat = clashIdealDelta(pool(30 * GB), NOW);
+  assert.equal(flat!.text, '与理想持平');
+  assert.equal(flat!.tone, 'muted');
+  // 缺周期时长、已到期、非机场平台返回 null
+  assert.equal(clashIdealDelta(pool(20 * GB, { minutes: null }), NOW), null);
+  assert.equal(clashIdealDelta(pool(20 * GB, { resetsAt: NOW - 60 }), NOW), null);
+  assert.equal(clashIdealDelta(pool(20 * GB, { platform: 'antigravity' }), NOW), null);
 });
 
 test('clashDailyAvg：剩余额度 ÷ 剩余天数，附已用占比；缺数据或已到期返回 null', () => {
