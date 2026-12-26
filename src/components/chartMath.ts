@@ -231,6 +231,12 @@ export interface MarkerPoint {
   key: number;
 }
 
+/** 规划图采样标记上限：长窗口约每天一个，短窗口固定 8 个，避免大量采样堆成密密麻麻的点 */
+export function markerLimit(spanSeconds: number): number {
+  const days = Math.max(1, Math.round(spanSeconds / 86400));
+  return Math.max(8, Math.min(16, days + 1));
+}
+
 /** 采样点多于 maxMarkers 时按序号等距抽取并保留首尾，避免标记重叠成杂乱形状 */
 export function pickMarkers(pts: MarkerPoint[], maxMarkers: number): MarkerPoint[] {
   if (pts.length <= maxMarkers) return pts;
@@ -241,6 +247,24 @@ export function pickMarkers(pts: MarkerPoint[], maxMarkers: number): MarkerPoint
     const idx = Math.round((last * i) / (maxMarkers - 1));
     const p = pts[idx];
     if (!out.length || out[out.length - 1].key !== p.key) out.push(p);
+  }
+  return out;
+}
+
+/**
+ * 去掉横向像素间距小于 minGapPx 的相邻标记（保留首尾），避免样本只覆盖窄区间时圆点挤成一团。
+ * pts 需按 x 升序。
+ */
+export function thinMarkers(pts: MarkerPoint[], minGapPx: number): MarkerPoint[] {
+  if (pts.length <= 2 || !(minGapPx > 0)) return pts;
+  const out: MarkerPoint[] = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    if (pts[i].x - out[out.length - 1].x >= minGapPx) out.push(pts[i]);
+  }
+  const last = pts[pts.length - 1];
+  if (out[out.length - 1].key !== last.key) {
+    if (out.length > 1 && last.x - out[out.length - 1].x < minGapPx) out.pop();
+    out.push(last);
   }
   return out;
 }

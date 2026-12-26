@@ -141,28 +141,28 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn command_matches_current_exe_with_launch_arg() {
-        let exe = r"C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe";
-        assert!(command_matches(r#""C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe" --autostart"#, exe));
+        let exe = r"C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe";
+        assert!(command_matches(r#""C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe" --autostart"#, exe));
         // 大小写不敏感
-        assert!(command_matches(r#""c:\users\lenovo\appdata\local\quotaradar\QUOTARADAR.exe" --autostart"#, exe));
+        assert!(command_matches(r#""c:\users\example\appdata\local\quotaradar\QUOTARADAR.exe" --autostart"#, exe));
         // 旧登记没有引号
-        assert!(command_matches(r#"C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe --autostart"#, exe));
+        assert!(command_matches(r#"C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe --autostart"#, exe));
         // 多余空白
-        assert!(command_matches(r#""C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe"   --autostart  "#, exe));
+        assert!(command_matches(r#""C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe"   --autostart  "#, exe));
     }
 
     #[cfg(target_os = "windows")]
     #[test]
     fn command_mismatches_other_path_or_missing_arg() {
-        let exe = r"C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe";
+        let exe = r"C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe";
         // 程序移动 / 重装后路径变了
-        assert!(!command_matches(r#""E:\code_project\target\release\quotaradar.exe" --autostart"#, exe));
+        assert!(!command_matches(r#""D:\Apps\QuotaRadar\quotaradar.exe" --autostart"#, exe));
         // 旧版本登记时没有启动参数
-        assert!(!command_matches(r#""C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe""#, exe));
-        assert!(!command_matches(r#""C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe" --minimized"#, exe));
+        assert!(!command_matches(r#""C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe""#, exe));
+        assert!(!command_matches(r#""C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe" --minimized"#, exe));
         // 引号不完整
-        assert!(!command_matches(r#""C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe --autostart"#, exe));
+        assert!(!command_matches(r#""C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe --autostart"#, exe));
         // 路径是另一个文件（前缀相同）
-        assert!(!command_matches(r#""C:\Users\Lenovo\AppData\Local\QuotaRadar\quotaradar.exe.bak" --autostart"#, exe));
+        assert!(!command_matches(r#""C:\Users\Example\AppData\Local\QuotaRadar\quotaradar.exe.bak" --autostart"#, exe));
     }
 }

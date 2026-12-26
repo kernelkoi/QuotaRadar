@@ -17,14 +17,8 @@ pub async fn refresh_now(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
     crate::scheduler::dispatch_anomaly_notices(&app, &state, &notices);
     crate::scheduler::dispatch_intel_notices(&app, &state, &new_items);
     let _ = app.emit("qr://updated", ());
-    // 每日明细同样按 5 分钟节流在后台拉取，完成后通知详情页重读数据库
-    let quota_state = state.inner().clone();
-    let quota_app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if crate::quota_history::sync_quota_history_if_due(&quota_state.store).await {
-            let _ = quota_app.emit("qr://quota-daily", ());
-        }
-    });
+    // 机场每日明细由调度器的独立循环按 5 分钟节流同步（见 scheduler.rs），
+    // 手动刷新不触发面板请求，避免每次点刷新都解密 Cookie 访问外部面板。
     Ok(())
 }
 

@@ -11,6 +11,7 @@ import {
   inSampleGap,
   intersectRanges,
   joinRuns,
+  markerLimit,
   niceTicks,
   normalizeChartMode,
   pickMarkers,
@@ -27,6 +28,7 @@ import {
   splitByGaps,
   summarizeByDay,
   supportsDaysMode,
+  thinMarkers,
   timeTicks,
   tsAtX,
   uncoveredRanges,
@@ -282,6 +284,38 @@ test('pickMarkers：点数不足时全部保留，超出时等距抽稀并保留
   for (let i = 1; i < picked.length; i++) assert.ok(picked[i].key > picked[i - 1].key, '标记按键严格递增（无重复）');
   // 极端上限不除零
   assert.deepEqual(pickMarkers(many, 1).map((p) => p.key), [many[0].key]);
+});
+
+test('markerLimit：短窗口固定 8 个，长窗口约每天一个并封顶 16', () => {
+  assert.equal(markerLimit(5 * 3600), 8);
+  assert.equal(markerLimit(86400), 8);
+  assert.equal(markerLimit(7 * 86400), 8);
+  assert.equal(markerLimit(14 * 86400), 15);
+  assert.equal(markerLimit(60 * 86400), 16);
+});
+
+test('thinMarkers：按像素间距剔除过近标记，保留首尾，窄区间不再堆叠', () => {
+  const dense = Array.from({ length: 12 }, (_, i) => ({
+    x: 318 + i * 2,
+    y: i,
+    at: 1000 + i * 60,
+    remaining: 50,
+    key: 1000 + i * 60,
+  }));
+  const thinned = thinMarkers(dense, 22);
+  assert.deepEqual(thinned.map((p) => p.key), [dense[0].key, dense[dense.length - 1].key]);
+  // 间距足够时保留全部
+  const spread = pts(8).map((p) => ({ ...p, x: p.x * 3 }));
+  assert.equal(thinMarkers(spread, 22).length, 8);
+  // 间距不足时保留首尾，且任意相邻标记间距不小于阈值
+  const narrow = pts(12);
+  const out = thinMarkers(narrow, 22);
+  assert.equal(out[0].key, narrow[0].key);
+  assert.equal(out[out.length - 1].key, narrow[11].key);
+  for (let i = 1; i < out.length; i++) assert.ok(out[i].x - out[i - 1].x >= 22);
+  // 点数过少或阈值非正时原样返回
+  assert.deepEqual(thinMarkers(pts(2), 22), pts(2));
+  assert.deepEqual(thinMarkers(pts(5), 0), pts(5));
 });
 
 // ============================ 视图模式 ============================

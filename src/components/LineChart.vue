@@ -13,6 +13,7 @@ import {
   fitYRange,
   inSampleGap,
   joinRuns,
+  markerLimit,
   niceTicks,
   pickMarkers,
   planAt,
@@ -24,6 +25,7 @@ import {
   sortByTs,
   splitByGaps,
   supportsDaysMode,
+  thinMarkers,
   timeTicks,
   tsAtX,
   uncoveredRanges,
@@ -177,8 +179,9 @@ const corridorPaths = computed(() => {
 const split = computed(() => splitByGaps(visibleSamples.value, props.gapSec));
 const solidRuns = computed(() => joinRuns(split.value, (br) => br.flat));
 
-// 折线简化容差（像素）：只保留偏离直线超过它的拐点，平稳段压成直线，变化明显处才密集。
-const SIMPLIFY_TOL = 2;
+// 折线简化容差（像素）：只保留偏离直线超过它的拐点，平稳段压成直线，变化明显处才保留拐点。
+// 取绘图区高度的约 2.3%（≈2 个百分点），把 1% 级的细碎台阶合并成平缓折线，悬停仍按原始采样取值。
+const SIMPLIFY_TOL = plotH * 0.023;
 
 function lineOf(pts: PlannerSample[]): string {
   const kept = simplifyPoints(pts, (s) => x(s.captured_at), (s) => y(s.remaining_percent), SIMPLIFY_TOL);
@@ -216,7 +219,7 @@ const resets = computed(() => {
 });
 
 // 曲线上的采样标记：只在简化后的折线拐点上画圆点（平稳段不再密密麻麻），
-// 再按约 14px 间距限量，避免标记堆叠成杂乱形状。
+// 再按时间跨度限量（长窗口约每天一个、短窗口 8 个），避免标记堆叠成杂乱形状。
 const markers = computed<MarkerPoint[]>(() => {
   const pts: MarkerPoint[] = [];
   for (const run of solidRuns.value) {
@@ -230,7 +233,7 @@ const markers = computed<MarkerPoint[]>(() => {
       });
     }
   }
-  return pickMarkers(pts, Math.max(8, Math.floor(plotW.value / 14) + 1));
+  return thinMarkers(pickMarkers(pts, markerLimit(domain.value.b - domain.value.a)), 22);
 });
 
 // X 轴刻度：落在整点 / 本地 0 点上；贴近两端的标签向外对齐，避免超出图框

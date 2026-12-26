@@ -12,6 +12,7 @@ import {
   inSampleGap,
   intersectRanges,
   joinRuns,
+  markerLimit,
   niceTicks,
   pickMarkers,
   planAt,
@@ -23,6 +24,7 @@ import {
   sortByTs,
   splitByGaps,
   supportsDaysMode,
+  thinMarkers,
   timeTicks,
   tsAtX,
   uncoveredRanges,
@@ -163,17 +165,18 @@ function planPathOf(sorted: CurvePoint[], a: number, b: number): string {
   return `M${pts.join('L')}`;
 }
 
-// 折线简化容差（像素）：只保留偏离直线超过它的拐点，平稳段压成直线，变化明显处才密集。
-const SIMPLIFY_TOL = 2;
+// 折线简化容差（像素）：只保留偏离直线超过它的拐点，平稳段压成直线，变化明显处才保留拐点。
+// 取绘图区高度的约 2.3%（≈2 个百分点），把 1% 级的细碎台阶合并成平缓折线，悬停仍按原始采样取值。
+const SIMPLIFY_TOL = plotH * 0.023;
 
 function lineOf(pts: PlannerSample[]): string {
   const kept = simplifyPoints(pts, (p) => x(p.captured_at), (p) => y(p.remaining_percent), SIMPLIFY_TOL);
   return kept.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(p.captured_at).toFixed(1)},${y(p.remaining_percent).toFixed(1)}`).join(' ');
 }
 
-// 采样点较多时等距抽取少量标记点，避免标记在「现在」附近堆叠成杂乱形状
-const MAX_MARKERS = 8;
-
+// 采样点较多时按时间跨度等距抽取少量标记点（长窗口约每天一个），避免标记堆叠；
+// 各池周期起点不同，样本可能只落在整段 x 轴的窄区间里，再按像素间距剔除过近的标记
+const MARKER_MIN_GAP = 22;
 const built = computed(() => {
   const { a, b } = domain.value;
   return visibleSources.value.map((s) => {
@@ -194,7 +197,7 @@ const built = computed(() => {
       planPaths: s.allCurves.map((c) => planPathOf(c, a, b)).filter((d) => d),
       actualPaths: joinRuns(split, (br) => br.flat).map(lineOf),
       dashedPaths: split.bridges.filter((br) => !br.flat).map((br) => lineOf([br.from, br.to])),
-      markers: pickMarkers(pts, MAX_MARKERS),
+      markers: thinMarkers(pickMarkers(pts, markerLimit(b - a)), MARKER_MIN_GAP),
     };
   });
 });
