@@ -47,7 +47,7 @@ cd src-tauri && cargo test     # 后端单元测试
 ## 安全红线（不得违反）
 
 - 不读取、不上传、不记录任何平台登录凭证 / token / keyring；不在日志或错误信息中输出凭证。
-  唯一例外（2026-12-20 用户明确授权，2026-12-21 扩展至机场额度快照）：机场套餐额度快照与每日明细直连面板时，可在内存中只读解密 QuotaPilot 的 `credentials.dpapi` 取得 `tj_auth` Cookie 用于请求 `cn-panel.tianjiyun.org` 的只读接口；凭据不得写日志、入库、回显或传给前端，失败时额度快照回退读 Clash Verge `profiles.yaml`、每日明细回退只读 QuotaPilot 本地数据库。
+  唯一例外（2026-12-20 用户明确授权，2026-12-21 扩展至机场额度快照）：机场套餐额度快照与每日明细直连面板时，可在内存中只读解密 QuotaPilot 的 `credentials.dpapi` 取得 `tj_auth` Cookie 用于请求 `panel.tianjiyun.org`（主站，2026-12-26 授权）与 `cn-panel.tianjiyun.org`（备用，均仅限 HTTPS，禁止跟随重定向） 的只读接口；凭据不得写日志、入库、回显或传给前端，失败时额度快照回退读 Clash Verge `profiles.yaml`、每日明细回退只读 QuotaPilot 本地数据库。
 - AGY 真实采集只允许调用官方文档化命令 `agy usage --json`（只读、使用 agy 自身登录态）；不得自行读取 `~/.gemini` 凭证、刷新 OAuth token、探测 language_server 端口/CSRF 或调用 Cloud Code 内部接口。
 - 不调用 `account/rateLimitResetCredit/consume` 或任何兑换、下单、写操作接口；不发模型推理请求探测额度。
 - 不做第三方账号反代、不绕过官方访问限制、不启动常驻 Chromium/Playwright。

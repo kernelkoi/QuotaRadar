@@ -19,7 +19,8 @@ const FETCH_AT_KEY: &str = "quota_fetch_at";
 const SOURCE_KEY: &str = "quota_source";
 const ERROR_KEY: &str = "quota_fetch_error";
 const FETCH_MIN_INTERVAL_SECS: i64 = 300;
-const PANEL_BASE_DEFAULT: &str = "https://cn-panel.tianjiyun.org";
+const PRIMARY: &str = "https://panel.tianjiyun.org";
+const BACKUP: &str = "https://cn-panel.tianjiyun.org";
 const PANEL_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_PANEL_BYTES: usize = 4 * 1024 * 1024;
 
@@ -206,11 +207,14 @@ fn read_quotapilot_cookie() -> Result<String, String> {
     let plain = dpapi::decrypt(&raw)?;
     let value: serde_json::Value =
         serde_json::from_slice(&plain).map_err(|e| format!("QuotaPilot 凭据格式异常：{e}"))?;
-    let cookie = value.get("cookie").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    if cookie.is_empty() || !cookie.contains("tj_auth=") {
-        return Err("QuotaPilot 凭据中没有 tj_auth".into());
-    }
-    Ok(cookie)
+    value.get("cookie").and_then(|v| v.as_str()).and_then(auth_cookie)
+        .map(str::to_owned).ok_or_else(|| "QuotaPilot 凭据缺少有效 tj_auth".into())
+}
+
+fn auth_cookie(raw: &str) -> Option<&str> {
+    raw.split(';').map(str::trim).find(|part| {
+        part.strip_prefix("tj_auth=").is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+    })
 }
 
 fn shanghai_date(ts: i64) -> String {
@@ -220,12 +224,22 @@ fn shanghai_date(ts: i64) -> String {
     format!("{:04}-{:02}-{:02}", dt.year(), u8::from(dt.month()), dt.day())
 }
 
-fn panel_base_url() -> String {
-    std::env::var("QUOTAPILOT_PROVIDER_BASE_URL")
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| PANEL_BASE_DEFAULT.to_string())
+// 主站优先走本机代理。仅允许两个固定的 HTTPS 目的地。
+async fn routes<T, F>(mut request: impl FnMut(&'static str, bool) -> F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    let mut errors = Vec::new();
+    for (base, proxy) in [(PRIMARY, true), (PRIMARY, false), (BACKUP, false), (BACKUP, true)] {
+        match request(base, proxy).await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                let route = if proxy { "代理" } else { "直连" };
+                errors.push(format!("{base} {route}：{err}"));
+            }
+        }
+    }
+    Err(errors.join("；"))
 }
 
 #[derive(Deserialize)]
@@ -325,7 +339,7 @@ fn panel_proxy_url() -> String {
 }
 
 fn build_panel_client(proxy: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, String> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    let mut b = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(timeout_secs));
     b = match proxy {
         Some(p) => b.proxy(reqwest::Proxy::all(p).map_err(|e| format!("代理配置失败：{e}"))?),
         None => b.no_proxy(),
@@ -381,25 +395,16 @@ async fn panel_get_json(
         serde_json::from_slice(&body).map_err(|e| format!("机场面板响应不是合法 JSON：{e}"))?;
     let st = value.get("status").and_then(|v| v.as_str()).unwrap_or("");
     if st != "success" {
-        let msg = value.get("message").and_then(|v| v.as_str()).unwrap_or("未知错误");
-        return Err(format!("机场面板返回失败：{msg}"));
+        return Err("机场面板返回失败".into());
     }
     Ok(value)
 }
 
 async fn panel_get_with_fallback(path: &str, cookie: &str) -> Result<serde_json::Value, String> {
-    let base = panel_base_url();
-    let direct = panel_direct_client()?;
-    match panel_get_json(&direct, &base, path, cookie).await {
-        Ok(v) => Ok(v),
-        Err(direct_err) => {
-            let proxy = panel_proxy_client()?;
-            match panel_get_json(&proxy, &base, path, cookie).await {
-                Ok(v) => Ok(v),
-                Err(proxy_err) => Err(format!("直连失败（{direct_err}），经本机代理失败（{proxy_err}）")),
-            }
-        }
-    }
+    routes(|base, proxy| async move {
+        let client = if proxy { panel_proxy_client()? } else { panel_direct_client()? };
+        panel_get_json(&client, base, path, cookie).await
+    }).await
 }
 
 async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
@@ -676,6 +681,26 @@ mod tests {
         // 2026-11-30 16:30 UTC = 2026-12-01 00:30 北京时间
         assert_eq!(shanghai_date(1_796_056_200), "2026-12-01");
         // 2026-11-30 15:30 UTC = 2026-11-30 23:30 北京时间
+    #[tokio::test]
+    async fn panel_failover() {
+        for n in 0..=4 {
+            let mut calls = Vec::new();
+            let result = routes(|host, proxy| {
+                calls.push((host, proxy));
+                std::future::ready(if calls.len() > n { Ok(()) } else { Err("offline".into()) })
+            }).await;
+            assert_eq!(result.is_ok(), n < 4);
+            let expected = [(PRIMARY, true), (PRIMARY, false), (BACKUP, false), (BACKUP, true)];
+            assert_eq!(calls, expected[..(n + 1).min(4)]);
+        }
+    }
+
+    #[test]
+    fn cookie_scope() {
+        assert_eq!(auth_cookie("a=x; tj_auth=test==; b=y"), Some("tj_auth=test=="));
+        assert_eq!(auth_cookie("not_tj_auth=x; tj_auth="), None);
+    }
+
         assert_eq!(shanghai_date(1_796_052_600), "2026-11-30");
     }
 
