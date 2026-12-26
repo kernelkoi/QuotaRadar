@@ -380,6 +380,7 @@ impl AppState {
         if !settings.traffic_enabled {
             return Ok(());
         }
+        let _guard = self.traffic_sample_lock.lock().await;
         let result = self.sample_traffic_inner(&settings).await;
         let mut rt = self.traffic.lock().unwrap();
         match result {
@@ -442,14 +443,17 @@ impl AppState {
 
         let mut rt = self.traffic.lock().unwrap();
         let switched = rt.source != TrafficSource::Clash;
-        if switched {
-            // 从网卡兜底切回 Clash：连接快照作废、累计值基线重置，避免跨来源重复计算
+        // 核心重启时 /traffic 累计值会回退；连接快照 id 也可能复用，必须一并作废
+        let restarted = rt.last_up_total.zip(rt.last_down_total).is_some_and(|(pu, pd)| {
+            traffic.up_total < pu || traffic.down_total < pd
+        });
+        if switched || restarted {
             rt.conns.clear();
         }
-        let first = rt.last_up_total.is_none() || switched;
+        let first = rt.last_up_total.is_none() || switched || restarted;
         // 累计值回退（核心重启）时跳过负差，仅重置基线
         let (delta_up, delta_down) = match (rt.last_up_total, rt.last_down_total) {
-            (Some(pu), Some(pd)) if traffic.up_total >= pu && traffic.down_total >= pd => {
+            (Some(pu), Some(pd)) if !first && traffic.up_total >= pu && traffic.down_total >= pd => {
                 (traffic.up_total - pu, traffic.down_total - pd)
             }
             _ => (0, 0),

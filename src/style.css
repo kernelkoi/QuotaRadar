@@ -293,6 +293,9 @@ code {
 .warn-text {
   color: var(--warn);
 }
+.ok-text {
+  color: var(--ok);
+}
 .bad-text {
   color: var(--err);
 }
@@ -1115,29 +1118,69 @@ code {
   color: var(--text2);
   font-variant-numeric: tabular-nums;
 }
-.w-ratio-val.tone-ok {
-  color: var(--ok);
+
+/* 机场套餐卡片（ClashPoolCard）：本期 / 今日双栏，两栏行结构一致以保持纵向对齐 */
+.clash-col {
+  min-width: 0;
 }
-.w-ratio-val.tone-warn {
-  color: var(--warn);
+.clash-col .w-num-row {
+  justify-content: flex-start;
 }
-.w-ratio-val.tone-muted {
-  color: var(--text3);
+.clash-col .w-num {
+  min-width: 0;
+  white-space: nowrap;
 }
-/* 机场套餐：右侧展示当天平均可用与已用占比，不可点击 */
+/* 大数字过长（TB 级用量）时缩小字号，避免挤出所在栏 */
+.w-num.long {
+  font-size: 46px;
+  letter-spacing: -1px;
+}
 .clash-stat {
   cursor: default;
 }
 .clash-stat::before {
   display: none;
 }
-/* 机场套餐左卡进度条下方的已用额度标注 */
-.w-used {
-  margin: -8px 0 10px;
-  font-size: 12px;
-  line-height: 1.4;
+/* 理想 / 差额行：理想值 + 竖分隔 + 带色点的差额标签 */
+.clash-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-height: 20px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: var(--text2);
+}
+.cb-ideal {
+  white-space: nowrap;
   color: var(--text3);
   font-variant-numeric: tabular-nums;
+}
+/* 本期理想值前的竖线与进度条上的理想标记同形 */
+.cb-ideal.mark::before {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 11px;
+  margin-right: 6px;
+  border-radius: 1px;
+  background: var(--text2);
+  vertical-align: -1px;
+}
+.clash-col .w-meta .fact.warn {
+  color: var(--warn);
+}
+/* 差额标签比普通事实略重，扫一眼就能分清节余 / 超支 */
+.clash-row .status {
+  font-weight: 500;
+}
+/* 进度条的可选状态类（默认外观不变）：超出理想 / 预算 → 橙色；套餐真正耗尽 → 红色 */
+.progress.is-over .fill {
+  background: var(--warn);
+}
+.progress.is-exhausted .fill {
+  background: var(--err);
 }
 
 .window {
@@ -1438,6 +1481,11 @@ code {
   letter-spacing: 0;
   color: var(--text3);
 }
+/* 摘要大数字过长（TB 级用量）时缩小字号 */
+.summary-num.long {
+  font-size: 44px;
+  letter-spacing: -1px;
+}
 .summary-facts {
   display: flex;
   flex-direction: column;
@@ -1652,6 +1700,13 @@ code {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+/* 机场预算的差额数值：节余绿色、超支橙色（需盖过 .metric .v 的默认色） */
+.metric .v.ok-text {
+  color: var(--ok);
+}
+.metric .v.warn-text {
+  color: var(--warn);
+}
 .metric .s {
   font-size: 11.5px;
   line-height: 1.45;
@@ -1728,6 +1783,16 @@ code {
 }
 .chart-tip-metrics.two {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.chart-tip-metrics.three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+/* 图例里的竖线标记（如机场套餐的理想进度） */
+.swatch.mark {
+  width: 2px;
+  height: 11px;
+  border-radius: 1px;
+  background: var(--text2);
 }
 .chart-tip-metric .k {
   font-size: 11px;

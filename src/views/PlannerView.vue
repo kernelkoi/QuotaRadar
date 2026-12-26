@@ -18,7 +18,8 @@ import {
   fmtDateWithWeekday,
 } from '../format';
 import { isShortWindow, sourceShort, sourceShortOf, sourceToneOf, statusTone } from '../present';
-import { clashDailyAvg, clashPerDayParts, clashTodayLabel, clashTodayStatus, clashUsedLabel, fmtQuotaBytes, fmtQuotaTotal } from '../present';
+import { fmtQuotaTotal } from '../present';
+import { calculateClashBudget, cycleDeltaText, cycleDaysLabel, cycleResetText, deltaAmountText, fmtBudgetBytes, fmtQuotaAmount, fmtQuotaPct, todayDeltaText, type ClashBudget } from '../clashBudget';
 import { daysModeLabel, gapThresholdSec, normalizeChartMode, plannerWindowStart, sortByCaptured, summarizeByDay } from '../components/chartMath';
 import type { ChartMode } from '../components/chartMath';
 
@@ -178,12 +179,15 @@ function findPool(id: string) {
   return props.dashboard.pools.find((p) => p.snapshot.pool_id === id);
 }
 
-// 机场套餐：规划页按「当天口径」展示（套餐已用、当天平均可用、今日已用 / 剩余）
-function clashTodayOf(pool: PoolView | undefined) {
-  return pool && pool.snapshot.platform === 'clash' ? clashDailyAvg(pool, props.now) : null;
+// 机场套餐：规划页展示套餐已用、本期差额、固定每日预算下的今日已用 / 预算余额，
+// 以及单独命名的动态指标「剩余时间日均可用」（真实剩余 ÷ 剩余天数，不是今日预算）
+function clashBudgetOf(pool: PoolView | undefined): ClashBudget | null {
+  return pool && pool.snapshot.platform === 'clash' ? calculateClashBudget(pool, props.now) : null;
 }
 const selectedPool = computed(() => (poolId.value === ALL ? undefined : findPool(poolId.value)));
-const clashToday = computed(() => clashTodayOf(selectedPool.value));
+const clashBudget = computed(() => clashBudgetOf(selectedPool.value));
+/** 摘要表的行：附带机场预算，模板里直接取 e.budget */
+const tableRows = computed(() => allViews.value.map((e) => ({ ...e, budget: clashBudgetOf(e.pool) })));
 const isBilling = computed(() => windowKind.value === 'billing');
 
 function windowStartOf(v: PlannerView | null | undefined): number | null {
@@ -363,7 +367,7 @@ const allSeries = computed<MultiSeries[]>(() => {
     const h = chartMode.value === 'days' ? (histories.value[histKey(e.pool, kindForPool(e.pool))] ?? null) : null;
     out.push({
       id: e.pool.snapshot.pool_id,
-      label: `${e.pool.snapshot.pool_label} · ${v.window.label}`,
+      label: `${e.pool.snapshot.pool_label}（${sourceShortOf(e.pool.snapshot.source)}） · ${v.window.label}`,
       color: seriesColor(idx),
       curve: v.curve,
       samples: v.samples,
@@ -479,10 +483,9 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                   <tr v-if="isBilling">
                     <th>额度池</th>
                     <th>套餐已用</th>
-                    <th>当天平均可用</th>
+                    <th>本期差额</th>
                     <th>今日已用</th>
-                    <th>今日剩余</th>
-                    <th>状态</th>
+                    <th>今日预算余额</th>
                     <th>重置时间</th>
                   </tr>
                   <tr v-else>
@@ -498,7 +501,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                 </thead>
                 <tbody>
                   <tr
-                    v-for="e in allViews"
+                    v-for="e in tableRows"
                     :key="e.pool.snapshot.pool_id"
                     class="clickable-row"
                     @click="openPool(e.pool.snapshot.pool_id)"
@@ -507,35 +510,37 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                       <span class="series-dot" :style="{ background: colorForPool(e.pool.snapshot.pool_id) }"></span>
                       <span class="series-name">{{ e.pool.snapshot.pool_label }}</span>
                       <span v-if="e.view" class="muted"> · {{ e.view.window.label }}</span>
+                      <span class="source-text" :class="sourceToneOf(e.pool.snapshot.source)">{{ sourceShortOf(e.pool.snapshot.source) }}</span>
                     </td>
-                    <template v-if="e.view && isBilling && clashTodayOf(e.pool)">
-                      <td>
-                        <b>{{ clashTodayOf(e.pool)!.usedPct.toFixed(1) }}%</b>
-                        <div class="cell-sub muted">已用 {{ fmtQuotaBytes(clashTodayOf(e.pool)!.usedBytes) }} / {{ fmtQuotaTotal(clashTodayOf(e.pool)!.totalBytes) }}</div>
-                      </td>
-                      <td>
-                        <b>{{ clashPerDayParts(clashTodayOf(e.pool)!).value }} {{ clashPerDayParts(clashTodayOf(e.pool)!).unit }}</b>
-                        <div class="cell-sub muted">剩余 {{ fmtQuotaBytes(clashTodayOf(e.pool)!.remainingBytes) }} ÷ {{ clashTodayOf(e.pool)!.daysLeft.toFixed(1) }} 天</div>
-                      </td>
-                      <td>
-                        <template v-if="clashTodayOf(e.pool)!.todayUsedBytes !== null">
-                          <b>{{ fmtQuotaBytes(clashTodayOf(e.pool)!.todayUsedBytes!) }}</b>
-                          <div v-if="clashTodayOf(e.pool)!.todayPct !== null" class="cell-sub muted">占当天平均 {{ clashTodayOf(e.pool)!.todayPct!.toFixed(1) }}%</div>
-                        </template>
-                        <span v-else class="muted">—</span>
-                      </td>
-                      <td>
-                        <template v-if="clashTodayOf(e.pool)!.todayRemainingBytes !== null">
-                          <b>{{ fmtQuotaBytes(clashTodayOf(e.pool)!.todayRemainingBytes!) }}</b>
-                        </template>
-                        <span v-else class="muted">—</span>
-                      </td>
-                      <td>
-                        <span class="status" :class="clashTodayStatus(clashTodayOf(e.pool)!).tone" :title="clashTodayLabel(clashTodayOf(e.pool)!)">
-                          <i class="dot"></i>{{ clashTodayStatus(clashTodayOf(e.pool)!).label }}
-                        </span>
-                      </td>
-                      <td class="muted">{{ resetsOf(e.view) }}</td>
+                    <template v-if="isBilling">
+                      <template v-if="e.view && e.budget">
+                        <td>
+                          <b>{{ fmtQuotaPct(e.budget.cycle.usedPct) }}</b>
+                          <div class="cell-sub muted">已用 {{ fmtBudgetBytes(e.budget.cycle.usedBytes) }} / {{ fmtQuotaTotal(e.budget.cycle.totalBytes) }}</div>
+                        </td>
+                        <td>
+                          <span class="status" :class="e.budget.cycle.delta?.tone ?? 'muted'">
+                            <i class="dot"></i>{{ cycleDeltaText(e.budget.cycle.delta) }}
+                          </span>
+                          <div class="cell-sub muted">理想 {{ e.budget.cycle.idealUsedBytes === null ? '—' : fmtBudgetBytes(e.budget.cycle.idealUsedBytes) }} − 已用</div>
+                        </td>
+                        <td>
+                          <template v-if="e.budget.today.usedBytes !== null">
+                            <b>{{ fmtBudgetBytes(e.budget.today.usedBytes) }}</b>
+                            <div v-if="e.budget.today.usedPct !== null" class="cell-sub muted">占固定预算 {{ fmtQuotaPct(e.budget.today.usedPct) }}</div>
+                          </template>
+                          <span v-else class="muted">— 暂无今日明细</span>
+                        </td>
+                        <td>
+                          <template v-if="e.budget.today.delta">
+                            <span class="status" :class="e.budget.today.delta.tone"><i class="dot"></i>{{ todayDeltaText(e.budget.today.delta) }}</span>
+                            <div class="cell-sub muted">固定预算 {{ fmtBudgetBytes(e.budget.today.idealBytes) }} − 今日已用</div>
+                          </template>
+                          <span v-else class="muted">—</span>
+                        </td>
+                        <td class="muted">{{ resetsOf(e.view) }}</td>
+                      </template>
+                      <td v-else colspan="6" class="muted">{{ e.view ? '暂无法计算套餐预算' : (e.error ?? '暂无法规划该额度池') }}</td>
                     </template>
                     <template v-else-if="e.view">
                       <td><b>{{ pctOf(e.view) }}</b></td>
@@ -550,7 +555,7 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
                       </td>
                       <td class="hide-md muted">{{ resetsOf(e.view) }}</td>
                     </template>
-                    <td v-else :colspan="isBilling ? 6 : 7" class="muted">{{ e.error ?? '暂无法规划该额度池' }}</td>
+                    <td v-else colspan="7" class="muted">{{ e.error ?? '暂无法规划该额度池' }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -560,48 +565,62 @@ const visibleHistory = computed(() => (showAllHistory.value ? historySamples.val
       </template>
 
       <template v-else-if="view">
-        <!-- 摘要：机场套餐按当天口径展示，其余平台按周期规划口径 -->
-        <template v-if="clashToday">
+        <!-- 摘要：机场套餐按固定每日预算展示（另列动态的剩余时间日均可用），其余平台按周期规划口径 -->
+        <template v-if="clashBudget">
           <div class="metrics metrics-5">
             <div class="metric">
               <div class="k">套餐已用</div>
-              <div class="v">{{ clashToday.usedPct.toFixed(1) }}%</div>
-              <div class="s">已用 {{ fmtQuotaBytes(clashToday.usedBytes) }} / {{ fmtQuotaTotal(clashToday.totalBytes) }}</div>
-              <ProgressBar :remaining="clashToday.usedPct" :plan="null" tone="muted" :label="clashUsedLabel(clashToday)" />
-            </div>
-            <div class="metric">
-              <div class="k">当天平均可用</div>
-              <div class="v">{{ clashPerDayParts(clashToday).value }} {{ clashPerDayParts(clashToday).unit }}</div>
-              <div class="s">剩余 {{ fmtQuotaBytes(clashToday.remainingBytes) }} ÷ 剩余 {{ clashToday.daysLeft.toFixed(1) }} 天</div>
-            </div>
-            <div class="metric">
-              <div class="k">今日已用</div>
-              <div class="v">{{ clashToday.todayUsedBytes !== null ? fmtQuotaBytes(clashToday.todayUsedBytes) : '—' }}</div>
-              <div class="s">{{ clashToday.todayPct !== null ? `占当天平均 ${clashToday.todayPct.toFixed(1)}%` : '暂无今日明细' }}</div>
+              <div class="v">{{ fmtQuotaPct(clashBudget.cycle.usedPct) }}</div>
+              <div class="s">已用 {{ fmtBudgetBytes(clashBudget.cycle.usedBytes) }} / {{ fmtQuotaTotal(clashBudget.cycle.totalBytes) }} · 剩余 {{ fmtQuotaAmount(clashBudget.cycle.remainingBytes) }}</div>
               <ProgressBar
-                v-if="clashToday.todayPct !== null"
-                :remaining="clashToday.todayPct"
-                :plan="null"
+                :remaining="Math.min(100, clashBudget.cycle.usedPct ?? 0)"
+                :plan="clashBudget.cycle.progressPct"
                 tone="muted"
-                :label="clashTodayLabel(clashToday)"
+                :class="{ 'is-over': clashBudget.cycle.delta?.state === 'over', 'is-exhausted': clashBudget.cycle.exhausted }"
+                :label="`套餐已用 ${fmtQuotaPct(clashBudget.cycle.usedPct)}`"
               />
             </div>
             <div class="metric">
-              <div class="k">今日剩余</div>
-              <div class="v">{{ clashToday.todayRemainingBytes !== null ? fmtQuotaBytes(clashToday.todayRemainingBytes) : '—' }}</div>
-              <div class="s">当天平均可用 − 今日已用</div>
+              <div class="k">本期差额</div>
+              <div class="v" :class="clashBudget.cycle.delta?.tone === 'ok' ? 'ok-text' : clashBudget.cycle.delta?.tone === 'warn' ? 'warn-text' : ''">{{ deltaAmountText(clashBudget.cycle.delta) }}</div>
+              <div class="s">
+                {{ cycleDeltaText(clashBudget.cycle.delta) }} · 理想 {{ clashBudget.cycle.idealUsedBytes === null ? '—' : fmtBudgetBytes(clashBudget.cycle.idealUsedBytes) }} − 已用
+              </div>
             </div>
             <div class="metric">
-              <div class="k">重置时间</div>
-              <div class="v">{{ view.window.resets_at ? fmtShortDateTime(view.window.resets_at) : '未知' }}</div>
-              <div class="s">{{ clashToday.daysLeft.toFixed(1) }} 天后重置 · {{ view.window.label }}</div>
+              <div class="k">今日已用</div>
+              <div class="v">{{ clashBudget.today.usedBytes !== null ? fmtBudgetBytes(clashBudget.today.usedBytes) : '—' }}</div>
+              <div class="s">{{ clashBudget.today.usedPct !== null ? `占固定预算 ${fmtQuotaPct(clashBudget.today.usedPct)}` : '暂无今日明细' }}</div>
+              <ProgressBar
+                v-if="clashBudget.today.usedPct !== null"
+                :remaining="Math.min(100, clashBudget.today.usedPct)"
+                :plan="null"
+                tone="muted"
+                :class="{ 'is-over': clashBudget.today.usedPct > 100 }"
+                :label="`今日已用 ${fmtQuotaPct(clashBudget.today.usedPct)}`"
+              />
+            </div>
+            <div class="metric">
+              <div class="k">今日预算余额</div>
+              <div class="v" :class="clashBudget.today.delta?.tone === 'ok' ? 'ok-text' : clashBudget.today.delta?.tone === 'warn' ? 'warn-text' : ''">{{ deltaAmountText(clashBudget.today.delta) }}</div>
+              <div class="s">{{ todayDeltaText(clashBudget.today.delta) }} · 固定预算 {{ clashBudget.today.idealBytes === null ? '—' : fmtBudgetBytes(clashBudget.today.idealBytes) }} − 今日已用</div>
+            </div>
+            <div class="metric">
+              <div class="k">剩余时间日均可用</div>
+              <div class="v">{{ clashBudget.sustainableDailyBytes !== null ? `${fmtQuotaAmount(clashBudget.sustainableDailyBytes)}/天` : '—' }}</div>
+              <div class="s">
+                <template v-if="clashBudget.sustainableDailyBytes !== null">剩余 {{ fmtQuotaAmount(clashBudget.cycle.remainingBytes) }} ÷ 剩余 {{ clashBudget.daysLeft?.toFixed(1) }} 天 · 动态参考值</template>
+                <template v-else-if="clashBudget.daysLeft !== null && clashBudget.daysLeft < 1">距重置不足 1 天，以实际剩余为准</template>
+                <template v-else>暂无可折算的剩余</template>
+              </div>
             </div>
           </div>
           <div class="hint-line">
-            <span class="status" :class="clashTodayStatus(clashToday).tone" :title="clashTodayLabel(clashToday)">
-              <i class="dot"></i>{{ clashTodayStatus(clashToday).label }}
+            <span class="status" :class="clashBudget.cycle.exhausted ? 'bad' : clashBudget.cycle.delta?.tone ?? 'muted'">
+              <i class="dot"></i>{{ clashBudget.cycle.exhausted ? '套餐流量已用尽' : cycleDeltaText(clashBudget.cycle.delta) }}
             </span>
-            <span>当天口径：今日已用来自机场面板每日明细；当天平均可用 = 剩余额度 ÷ 剩余天数，用于估算到期前每天可用额度。</span>
+            <span>重置 {{ view.window.resets_at ? fmtShortDateTime(view.window.resets_at) : '未知' }}（{{ cycleResetText(clashBudget) || '等待新周期数据' }}）。</span>
+            <span>今日预算 = 套餐总量 ÷ 周期天数（{{ cycleDaysLabel(clashBudget.cycle.days) }}），周期内固定；剩余时间日均可用 = 真实剩余 ÷ 剩余天数，随时间与用量变化。</span>
           </div>
         </template>
         <template v-else>

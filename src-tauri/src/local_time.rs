@@ -4,20 +4,13 @@
 
 use time::{OffsetDateTime, UtcOffset};
 
-/// Unix 秒 → 本地日期 `YYYY-MM-DD`。
-pub fn fmt_local_date(ts: i64) -> String {
-    let dt = OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    let (dt, _) = match UtcOffset::current_local_offset() {
-        Ok(offset) => (dt.to_offset(offset), ""),
-        Err(_) => (dt, " UTC"),
-    };
-    format!("{:04}-{:02}-{:02}", dt.year(), u8::from(dt.month()), dt.day())
-}
-
-/// Unix 秒 → 本地时间 `YYYY-MM-DD HH:MM`；无法确定本地时区时退回 UTC 并加 ` UTC` 后缀。
+/// Unix 秒 → 本地时间 `YYYY-MM-DD HH:MM`；时间戳非法时返回明确的占位文本，
+/// 无法确定本地时区时退回 UTC 并加 ` UTC` 后缀。
 pub fn fmt_local_minute(ts: i64) -> String {
-    let dt = OffsetDateTime::from_unix_timestamp(ts).unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    fmt(dt, false)
+    match OffsetDateTime::from_unix_timestamp(ts) {
+        Ok(dt) => fmt(dt, false),
+        Err(_) => "时间无效".to_string(),
+    }
 }
 
 /// 当前本地时间 `YYYY-MM-DD HH:MM:SS`，用于日志。
@@ -78,6 +71,7 @@ mod tests {
 
     #[test]
     fn invalid_timestamp_does_not_panic() {
-        assert_eq!(fmt_local_minute(i64::MAX).len(), fmt_local_minute(0).len());
+        assert_eq!(fmt_local_minute(i64::MAX), "时间无效");
+        assert_eq!(fmt_local_minute(i64::MIN), "时间无效");
     }
 }

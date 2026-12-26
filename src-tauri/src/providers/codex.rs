@@ -38,6 +38,8 @@ async fn read_via_app_server() -> Result<Value, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // 切到临时目录执行，避免当前工作目录里的同名可执行文件被 cmd /C 优先命中
+        .current_dir(std::env::temp_dir())
         .kill_on_drop(true);
 
     let mut child = cmd
@@ -46,20 +48,25 @@ async fn read_via_app_server() -> Result<Value, String> {
     let pid = child.id();
     let outcome = tokio::time::timeout(READ_TIMEOUT, session(&mut child)).await;
 
-    // 主动结束子进程（Windows 下连同 cmd 子进程树一起结束）
-    let _ = child.start_kill();
+    // 主动结束子进程（Windows 下连同 cmd 子进程树一起结束）：
+    // 必须先 taskkill /T 再直接 kill——先杀 cmd.exe 后 taskkill 找不到 codex 子进程，会留下孤儿进程。
+    // 只在子进程仍在运行时执行，避免 PID 已被复用时误杀无关进程。
     #[cfg(windows)]
     if let Some(pid) = pid {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .status();
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .status()
+                .await;
+        }
     }
     #[cfg(not(windows))]
     let _ = pid;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
 
     match outcome {
         Err(_) => Err("读取 Codex 额度超时（app-server 未在 25 秒内返回）".into()),

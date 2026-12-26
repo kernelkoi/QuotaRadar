@@ -75,23 +75,33 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-#[derive(Debug, Deserialize)]
-struct Feed {
-    #[serde(default)]
-    resets: Vec<RawReset>,
-}
+/// 响应体上限：情报列表正常只有几十 KB，超限直接拒绝，避免异常响应占满内存。
+const MAX_FEED_BYTES: usize = 2 * 1024 * 1024;
 
+/// 宽松解析单条记录：字段类型异常（如 null / 数字）时只丢弃该字段或该条，不让整份列表解析失败。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawReset {
     #[serde(default)]
     post_id: Option<Value>,
     #[serde(default)]
-    url: Option<String>,
+    url: Option<Value>,
     #[serde(default)]
-    posted_at: Option<String>,
+    posted_at: Option<Value>,
     #[serde(default)]
-    reset_type: Option<String>,
+    reset_type: Option<Value>,
+}
+
+/// 从顶层 JSON 取 resets 数组：缺失 / null / 非数组都视为空列表；单条结构异常则跳过该条。
+fn parse_resets(body: &Value) -> Vec<RawReset> {
+    body.get("resets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| serde_json::from_value::<RawReset>(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// 拉取全部平台情报，按平台逐个返回结果；部分平台失败时仍返回成功平台的条目。
@@ -118,8 +128,27 @@ async fn fetch_one(client: &reqwest::Client, platform: &str, url: &str, now: i64
         if !status.is_success() {
             return Err(format!("{url} 返回 HTTP {}", status.as_u16()));
         }
-        let feed: Feed = resp.json().await.map_err(|e| format!("解析 {url} 返回失败：{e}"))?;
-        Ok(feed.resets.iter().filter_map(|r| normalize(platform, r, now)).collect())
+        if resp.content_length().is_some_and(|n| n as usize > MAX_FEED_BYTES) {
+            return Err(format!("{url} 响应过大，已拒绝解析"));
+        }
+        let mut resp = resp;
+        let mut body: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("读取 {url} 返回失败：{e}"))?
+        {
+            if body.len() + chunk.len() > MAX_FEED_BYTES {
+                return Err(format!("{url} 响应过大，已拒绝解析"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let value: Value = serde_json::from_slice(&body)
+            .map_err(|e| format!("解析 {url} 返回失败：{e}"))?;
+        Ok(parse_resets(&value)
+            .iter()
+            .filter_map(|r| normalize(platform, r, now))
+            .collect())
     }
     .await;
     let (items, error) = match fetched {
@@ -135,12 +164,22 @@ fn normalize(platform: &str, r: &RawReset, now: i64) -> Option<IntelItem> {
         Some(Value::Number(n)) => n.to_string(),
         _ => return None,
     };
-    let posted_at = r.posted_at.as_deref().and_then(parse_rfc3339)?;
-    let url = r.url.clone().filter(|s| s.starts_with("https://")).unwrap_or_else(|| format!("https://x.com/i/status/{post_id}"));
-    let reset_type = r.reset_type.clone().and_then(|s| match s.as_str() {
-        "automatic" | "banked" | "both" => Some(s),
-        _ => None,
-    });
+    let posted_at = r.posted_at.as_ref().and_then(|v| v.as_str()).and_then(parse_rfc3339)?;
+    let url = r
+        .url
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .filter(|s| s.starts_with("https://"))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("https://x.com/i/status/{post_id}"));
+    let reset_type = r
+        .reset_type
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(|s| match s {
+            "automatic" | "banked" | "both" => Some(s.to_string()),
+            _ => None,
+        });
     let (platform_label, credit_url) = if platform == "codex" {
         ("Codex", CREDIT_CODEX)
     } else {
@@ -180,11 +219,10 @@ fn normalize(platform: &str, r: &RawReset, now: i64) -> Option<IntelItem> {
 /// 供单元测试与解析验证使用：解析 API 原始 JSON。
 #[cfg(test)]
 pub fn parse_feed_json(platform: &str, body: &Value, now: i64) -> Vec<IntelItem> {
-    let feed: Feed = match serde_json::from_value(body.clone()) {
-        Ok(f) => f,
-        Err(_) => return vec![],
-    };
-    feed.resets.iter().filter_map(|r| normalize(platform, r, now)).collect()
+    parse_resets(body)
+        .iter()
+        .filter_map(|r| normalize(platform, r, now))
+        .collect()
 }
 
 #[cfg(test)]
@@ -233,5 +271,27 @@ mod tests {
         assert_eq!(items[0].url, "https://x.com/i/status/555");
         assert!(items[0].title.contains("Antigravity"));
         assert!(items[0].summary.contains("antigravity-reset"));
+    }
+
+    #[test]
+    fn malformed_and_null_entries_do_not_break_the_feed() {
+        let body = json!({
+            "resets": [
+                null,
+                "garbage",
+                { "postId": "777", "postedAt": "2026-12-05T22:05:13.000Z", "resetType": 123, "url": 456 },
+                { "postId": "888", "postedAt": "2026-12-06T22:05:13.000Z", "resetType": "automatic" }
+            ]
+        });
+        let items = parse_feed_json("codex", &body, 100);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].uid, "tokenusage:codex:777");
+        assert!(items[0].reset_type.is_none());
+        assert_eq!(items[0].url, "https://x.com/i/status/777");
+        assert_eq!(items[1].reset_type.as_deref(), Some("automatic"));
+        // resets 为 null / 缺失 / 非数组时返回空列表而不是解析失败
+        assert!(parse_feed_json("codex", &json!({ "resets": null }), 100).is_empty());
+        assert!(parse_feed_json("codex", &json!({}), 100).is_empty());
+        assert!(parse_feed_json("codex", &json!({ "resets": {} }), 100).is_empty());
     }
 }

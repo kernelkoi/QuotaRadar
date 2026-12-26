@@ -5,7 +5,6 @@
 //! 经用户明确授权，直连所需的面板凭据仅在内存中从 QuotaPilot 的 DPAPI 文件解密使用，
 //! 不写日志、不入库、不回显。拉取结果写入本机 `quota_daily` 表，离线时仍能展示已有历史。
 
-use crate::local_time::fmt_local_date;
 use crate::storage::Store;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -84,11 +83,14 @@ pub fn find_quotapilot_db() -> Option<PathBuf> {
 }
 
 fn open_readonly(path: &PathBuf) -> Result<Connection, String> {
-    Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| format!("无法以只读方式打开 QuotaPilot 数据库：{e}"))
+    .map_err(|e| format!("无法以只读方式打开 QuotaPilot 数据库：{e}"))?;
+    // QuotaPilot 正在写库 / 切换 WAL 时等待锁释放，而不是立即 SQLITE_BUSY 失败
+    let _ = conn.busy_timeout(Duration::from_millis(2000));
+    Ok(conn)
 }
 
 /// 只读读取 QuotaPilot 当前生效套餐周期的开始时间（秒级时间戳）。
@@ -108,11 +110,19 @@ pub fn active_cycle_start(resets_at: i64) -> Option<i64> {
     .filter(|t| *t > 0)
 }
 
-/// 每日明细同步时记录的周期起始日期（北京时间 YYYY-MM-DD）→ 当天 0 点的时间戳。
-pub fn stored_cycle_start_ts(store: &Store) -> Option<i64> {
+/// 仅当每日明细记录的周期结束日期与当前重置时间同属一天（北京时间）时，返回周期起始时间戳；
+/// 避免周期切换后把上一周期的起点套到新周期上，推算出一倍多的错误周期时长。
+pub fn stored_cycle_start_ts_for(store: &Store, resets_at: i64) -> Option<i64> {
     let raw = store.get_kv(CYCLE_KEY)?;
     let meta: QuotaCycleMeta = serde_json::from_str(&raw).ok()?;
-    let mut parts = meta.start_date.split('-');
+    if meta.end_date.is_empty() || meta.end_date != shanghai_date(resets_at) {
+        return None;
+    }
+    parse_shanghai_date_ts(&meta.start_date)
+}
+
+fn parse_shanghai_date_ts(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
     let y: i32 = parts.next()?.parse().ok()?;
     let m: u8 = parts.next()?.parse().ok()?;
     let d: u8 = parts.next()?.parse().ok()?;
@@ -290,7 +300,7 @@ fn parse_subscribe(value: &serde_json::Value) -> Result<PanelSubscribe, String> 
     let used = if d.used_bytes > 0 {
         d.used_bytes
     } else {
-        d.upload_bytes.max(0) + d.download_bytes.max(0)
+        d.upload_bytes.max(0).saturating_add(d.download_bytes.max(0))
     };
     Ok(PanelSubscribe {
         plan_id: d.plan_id,
@@ -387,9 +397,17 @@ async fn panel_get_json(
     if resp.content_length().is_some_and(|n| n as usize > MAX_PANEL_BYTES) {
         return Err("机场面板响应过大，已拒绝解析".into());
     }
-    let body = resp.bytes().await.map_err(|e| format!("读取机场面板响应失败：{e}"))?;
-    if body.len() > MAX_PANEL_BYTES {
-        return Err("机场面板响应过大，已拒绝解析".into());
+    let mut resp = resp;
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取机场面板响应失败：{e}"))?
+    {
+        if body.len() + chunk.len() > MAX_PANEL_BYTES {
+            return Err("机场面板响应过大，已拒绝解析".into());
+        }
+        body.extend_from_slice(&chunk);
     }
     let value: serde_json::Value =
         serde_json::from_slice(&body).map_err(|e| format!("机场面板响应不是合法 JSON：{e}"))?;
@@ -420,8 +438,8 @@ async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
     for item in items {
         let date = shanghai_date(item.at);
         let e = merged.entry(date).or_insert((0, 0));
-        e.0 += item.upload_bytes.max(0);
-        e.1 += item.download_bytes.max(0);
+        e.0 = e.0.saturating_add(item.upload_bytes.max(0));
+        e.1 = e.1.saturating_add(item.download_bytes.max(0));
     }
     let rows: Vec<(String, i64, i64)> = merged.into_iter().map(|(d, (u, dn))| (d, u, dn)).collect();
     if rows.is_empty() {
@@ -430,26 +448,34 @@ async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
 
     // 本周期结束时间优先取 nextResetAt（下次周期重置）；expiredAt 是订阅整体到期时间，
     // 自动续费套餐里两者可能相差很远（与 QuotaPilot 的 plan_cycles.ends_at 口径一致）。
-    let end_date = sub
+    let end_ts = sub
         .next_reset_at
-        .or(sub.expired_at)
         .filter(|ts| *ts > 0)
+        .or(sub.expired_at.filter(|ts| *ts > 0));
+    let end_date = end_ts
         .map(shanghai_date)
         .unwrap_or_else(|| rows.last().map(|r| r.0.clone()).unwrap_or_default());
+    // 周期开始日期优先用 QuotaPilot 当前生效周期（与回退路径口径一致），
+    // 避免面板返回跨周期历史明细时把上一周期流量算进本周期。
+    let start_date = end_ts
+        .and_then(active_cycle_start)
+        .map(shanghai_date)
+        .unwrap_or_else(|| rows[0].0.clone());
+    let n = store.upsert_quota_daily(&rows, "panel", crate::engine::now_ts());
+    if n == 0 {
+        return Err("每日明细写入本机数据库失败".into());
+    }
+    // 明细写入成功后再更新周期元数据与来源，避免写库失败时元数据已换新而明细仍是旧数据
     let meta = QuotaCycleMeta {
         plan_name: sub.plan_name,
         total_bytes: sub.total_bytes,
-        start_date: rows[0].0.clone(),
+        start_date,
         end_date,
     };
     if let Ok(json) = serde_json::to_string(&meta) {
         store.set_kv(CYCLE_KEY, &json);
     }
     store.set_kv(SOURCE_KEY, "机场面板每日明细（直连）");
-    let n = store.upsert_quota_daily(&rows, "panel", crate::engine::now_ts());
-    if n == 0 {
-        return Err("每日明细写入本机数据库失败".into());
-    }
     Ok(n)
 }
 
@@ -521,7 +547,9 @@ pub fn sync_from_quotapilot(store: &Store) -> Result<usize, String> {
         let mapped = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))
             .map_err(|e| format!("读取 daily_traffic 失败：{e}"))?;
-        rows = mapped.flatten().collect();
+        rows = mapped
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("读取 daily_traffic 失败：{e}"))?;
     }
     if rows.is_empty() {
         return Err("QuotaPilot 中还没有每日明细".into());
@@ -545,35 +573,46 @@ pub fn sync_from_quotapilot(store: &Store) -> Result<usize, String> {
         .optional()
         .map_err(|e| format!("读取 plan_cycles 失败：{e}"))?;
 
+    let n = store.upsert_quota_daily(&rows, "quotapilot", crate::engine::now_ts());
+    if n == 0 {
+        return Err("每日明细写入本机数据库失败".into());
+    }
+    // 明细写入成功后再更新周期元数据；日期统一按北京时间（与面板路径和 stored_cycle_start_ts 口径一致）
     if let Some((plan_name, total, _reserved, started_at, ends_at)) = cycle {
         let meta = QuotaCycleMeta {
             plan_name,
             total_bytes: total,
-            start_date: fmt_local_date(started_at),
+            start_date: shanghai_date(started_at),
             end_date: ends_at
-                .map(fmt_local_date)
+                .map(shanghai_date)
                 .unwrap_or_else(|| rows.last().map(|r| r.0.clone()).unwrap_or_default()),
         };
         if let Ok(json) = serde_json::to_string(&meta) {
             store.set_kv(CYCLE_KEY, &json);
         }
     }
-
-    let n = store.upsert_quota_daily(&rows, "quotapilot", crate::engine::now_ts());
-    if n == 0 {
-        return Err("每日明细写入本机数据库失败".into());
-    }
     Ok(n)
 }
 
-/// 机场套餐今天（本地日期）的已用流量（字节），来自已同步的每日明细缓存；没有今天的记录时返回 None。
-pub fn today_used_bytes(store: &Store) -> Option<i64> {
-    let today = fmt_local_date(crate::engine::now_ts());
-    store
+/// 机场套餐今日已用流量及其所属的北京时间日期。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TodayUsage {
+    /// `YYYY-MM-DD`（北京时间），与每日明细的统计日一致
+    pub date: String,
+    /// 已用流量（字节）；没有这一天的每日明细时为 None（与真实的 0 字节记录区分）
+    pub used_bytes: Option<i64>,
+}
+
+/// 机场套餐今天（北京时间，与每日明细统计日一致）的已用流量，来自已同步的每日明细缓存。
+/// 一并返回所属日期：前端缓存的 dashboard 跨过零点后，据此丢弃仍属于昨天的数据，不把它当成今天的用量。
+pub fn today_used(store: &Store, now: i64) -> TodayUsage {
+    let date = shanghai_date(now);
+    let used_bytes = store
         .quota_daily_all()
         .into_iter()
-        .find(|(date, _, _)| *date == today)
-        .map(|(_, up, down)| up.max(0) + down.max(0))
+        .find(|(d, _, _)| *d == date)
+        .map(|(_, up, down)| up.max(0).saturating_add(down.max(0)));
+    TodayUsage { date, used_bytes }
 }
 
 fn load_cycle(store: &Store) -> Option<QuotaCycleMeta> {
@@ -594,13 +633,13 @@ pub fn build_quota_daily(store: &Store, error: Option<String>) -> QuotaDailyView
     if let Some(c) = &cycle {
         for (date, up, down) in all {
             if date.as_str() >= c.start_date.as_str() && date.as_str() <= c.end_date.as_str() {
-                used += up + down;
+                used = used.saturating_add(up.saturating_add(down));
                 days.push(QuotaDailyPoint { date, up, down });
             }
         }
     } else {
         for (date, up, down) in all {
-            used += up + down;
+            used = used.saturating_add(up.saturating_add(down));
             days.push(QuotaDailyPoint { date, up, down });
         }
     }
@@ -628,7 +667,7 @@ pub fn build_quota_daily(store: &Store, error: Option<String>) -> QuotaDailyView
         plan_name,
         cycle_start,
         cycle_end,
-        today: fmt_local_date(now),
+        today: shanghai_date(now),
         total_bytes,
         used_bytes: used,
         earliest_date,
@@ -641,6 +680,26 @@ pub fn build_quota_daily(store: &Store, error: Option<String>) -> QuotaDailyView
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn panel_failover() {
+        for n in 0..=4 {
+            let mut calls = Vec::new();
+            let result = routes(|host, proxy| {
+                calls.push((host, proxy));
+                std::future::ready(if calls.len() > n { Ok(()) } else { Err("offline".into()) })
+            }).await;
+            assert_eq!(result.is_ok(), n < 4);
+            let expected = [(PRIMARY, true), (PRIMARY, false), (BACKUP, false), (BACKUP, true)];
+            assert_eq!(calls, expected[..(n + 1).min(4)]);
+        }
+    }
+
+    #[test]
+    fn cookie_scope() {
+        assert_eq!(auth_cookie("a=x; tj_auth=test==; b=y"), Some("tj_auth=test=="));
+        assert_eq!(auth_cookie("not_tj_auth=x; tj_auth="), None);
+    }
 
     #[test]
     fn view_without_cache_is_unavailable_and_explains() {
@@ -681,26 +740,6 @@ mod tests {
         // 2026-11-30 16:30 UTC = 2026-12-01 00:30 北京时间
         assert_eq!(shanghai_date(1_796_056_200), "2026-12-01");
         // 2026-11-30 15:30 UTC = 2026-11-30 23:30 北京时间
-    #[tokio::test]
-    async fn panel_failover() {
-        for n in 0..=4 {
-            let mut calls = Vec::new();
-            let result = routes(|host, proxy| {
-                calls.push((host, proxy));
-                std::future::ready(if calls.len() > n { Ok(()) } else { Err("offline".into()) })
-            }).await;
-            assert_eq!(result.is_ok(), n < 4);
-            let expected = [(PRIMARY, true), (PRIMARY, false), (BACKUP, false), (BACKUP, true)];
-            assert_eq!(calls, expected[..(n + 1).min(4)]);
-        }
-    }
-
-    #[test]
-    fn cookie_scope() {
-        assert_eq!(auth_cookie("a=x; tj_auth=test==; b=y"), Some("tj_auth=test=="));
-        assert_eq!(auth_cookie("not_tj_auth=x; tj_auth="), None);
-    }
-
         assert_eq!(shanghai_date(1_796_052_600), "2026-11-30");
     }
 
@@ -746,26 +785,43 @@ mod tests {
     }
 
     #[test]
-    fn today_used_bytes_reads_todays_daily_row() {
+    fn today_used_reads_todays_daily_row_and_reports_its_date() {
         let store = Store::open_memory().unwrap();
-        assert_eq!(today_used_bytes(&store), None);
-        let today = fmt_local_date(crate::engine::now_ts());
+        let now = crate::engine::now_ts();
+        // 没有今天的明细：日期仍是今天，用量为 None（不是 0）
+        let empty = today_used(&store, now);
+        assert_eq!(empty.date, shanghai_date(now));
+        assert_eq!(empty.used_bytes, None);
+        let today = empty.date.clone();
         store
-            .upsert_quota_daily(&[(today.clone(), 100, 250)], "panel", crate::engine::now_ts());
-        assert_eq!(today_used_bytes(&store), Some(350));
+            .upsert_quota_daily(&[(today.clone(), 100, 250), ("2000-01-01".into(), 9, 9)], "panel", now);
+        let used = today_used(&store, now);
+        assert_eq!(used.date, today);
+        assert_eq!(used.used_bytes, Some(350));
+        // 真实的 0 字节记录返回 Some(0)
+        store.upsert_quota_daily(&[(today.clone(), 0, 0)], "panel", now);
+        assert_eq!(today_used(&store, now).used_bytes, Some(0));
+        // 到了下一个北京时间自然日，昨天的记录不会被当成今天的用量
+        let next_day = today_used(&store, now + 86400);
+        assert_ne!(next_day.date, today);
+        assert_eq!(next_day.used_bytes, None);
     }
 
     #[test]
-    fn stored_cycle_start_parses_shanghai_midnight() {
+    fn stored_cycle_start_parses_shanghai_midnight_and_checks_cycle_end() {
         let store = Store::open_memory().unwrap();
         store.set_kv(
             CYCLE_KEY,
             r#"{"plan_name":"测试套餐","total_bytes":10000,"start_date":"2026-12-01","end_date":"2027-01-04"}"#,
         );
         // 2026-12-01 00:00 北京时间 = 2026-11-30 16:00 UTC
-        assert_eq!(stored_cycle_start_ts(&store), Some(1_796_054_400));
+        let end_day = parse_shanghai_date_ts("2027-01-04").unwrap();
+        assert_eq!(stored_cycle_start_ts_for(&store, end_day + 3600), Some(1_796_054_400));
+        // 重置时间不在 end_date 当天（周期已切换）时不再沿用旧起点
+        assert_eq!(stored_cycle_start_ts_for(&store, end_day - 3600), None);
+        assert_eq!(stored_cycle_start_ts_for(&store, end_day + 86400 + 3600), None);
         store.set_kv(CYCLE_KEY, r#"{"plan_name":"测试套餐","start_date":"bad","end_date":""}"#);
-        assert_eq!(stored_cycle_start_ts(&store), None);
-        assert_eq!(stored_cycle_start_ts(&Store::open_memory().unwrap()), None);
+        assert_eq!(stored_cycle_start_ts_for(&store, end_day), None);
+        assert_eq!(stored_cycle_start_ts_for(&Store::open_memory().unwrap(), end_day), None);
     }
 }

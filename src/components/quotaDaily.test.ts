@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildDailySeries, dateTicks, parseDay, plannedAt } from './quotaDaily.ts';
+import { buildDailySeries, dailyAxisMax, dateTicks, dayBudgetState, dayBudgetText, parseDay, plannedAt } from './quotaDaily.ts';
 import type { QuotaDailyView } from '../types.ts';
 
 function view(over: Partial<QuotaDailyView> = {}): QuotaDailyView {
@@ -79,4 +79,36 @@ test('dateTicks 数量受限且首尾落在周期内', () => {
   assert.equal(ticks[0].label, '12-01');
   assert.equal(ticks[ticks.length - 1].label, '01-04');
   assert.equal(ticks[ticks.length - 1].ts, b);
+});
+
+test('dayBudgetState / dayBudgetText：按固定理想预算判断某天是否超预算', () => {
+  const GB = 1024 ** 3;
+  const budget = (200 * GB) / 30;
+  const over = dayBudgetText(8.2 * GB, budget);
+  assert.equal(over!.text, '超用 1.53 GB');
+  assert.equal(over!.tone, 'warn');
+  assert.equal(dayBudgetText(2 * GB, budget)!.text, '结余 4.67 GB');
+  assert.equal(dayBudgetText(2 * GB, budget)!.tone, 'ok');
+  assert.equal(dayBudgetText(budget, budget)!.text, '与理想持平');
+  // 缺明细或缺预算：不判断、不补零
+  assert.equal(dayBudgetText(null, budget), null);
+  assert.equal(dayBudgetText(2 * GB, null), null);
+  assert.equal(dayBudgetText(2 * GB, 0), null);
+  assert.equal(dayBudgetState({ dayBytes: 8.2 * GB }, budget), 'over');
+  assert.equal(dayBudgetState({ dayBytes: 2 * GB }, budget), 'within');
+  // 真实的 0 字节记录在预算内；缺明细是 unknown
+  assert.equal(dayBudgetState({ dayBytes: 0 }, budget), 'within');
+  assert.equal(dayBudgetState({ dayBytes: null }, budget), 'unknown');
+  assert.equal(dayBudgetState({ dayBytes: 8.2 * GB }, null), 'unknown');
+});
+
+test('dailyAxisMax：覆盖预算参考线与最大单日用量并留出顶部空间', () => {
+  const days = buildDailySeries(view())!.days;
+  // 最大单日 200 字节，无预算 → 200 × 1.15
+  assert.equal(dailyAxisMax(days, null), 200 * 1.15);
+  // 预算 1000 大于所有单日用量 → 以预算为准
+  assert.equal(dailyAxisMax(days, 1000), 1000 * 1.15);
+  // 没有任何数据
+  assert.equal(dailyAxisMax([], null), 0);
+  assert.equal(dailyAxisMax([{ dayBytes: null }], null), 0);
 });

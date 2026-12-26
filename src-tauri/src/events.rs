@@ -71,6 +71,15 @@ fn fmt_ts(ts: Option<i64>) -> String {
     ts.map(crate::local_time::fmt_local_minute).unwrap_or_else(|| "未知".into())
 }
 
+/// 百分点变化量带符号输出（避免负数再拼 "+" 变成 "+-x.x"）。
+fn fmt_gain(gain: f64) -> String {
+    if gain >= 0.0 {
+        format!("+{gain:.1}")
+    } else {
+        format!("{gain:.1}")
+    }
+}
+
 /// 纯函数：对比同平台/额度池/窗口的前后两次状态，判定是否出现重置或异常恢复。
 pub fn classify(prev: &WindowState, new: &WindowState, now: i64) -> Option<Anomaly> {
     classify_inner(prev, new, now, false)
@@ -88,7 +97,9 @@ fn classify_inner(prev: &WindowState, new: &WindowState, now: i64, metered: bool
     // 滚动窗口（如 Codex 5 小时窗口）每次读取时 resetsAt 会随墙钟一起顺延；
     // 若重置时间的位移与经过的时间基本一致，视为自然滚动而非异常。
     let sliding = match (prev.resets_at, new.resets_at) {
-        (Some(a), Some(b)) => ((b - a) - elapsed).abs() <= RESET_SHIFT_TOLERANCE,
+        // 上一周期已过期时，新重置时间属于下一周期而不是滚动顺延；
+        // 否则空闲一个周期后重新使用，正常重置会被误判为自然滚动而漏报。
+        (Some(a), Some(b)) => a > now && ((b - a) - elapsed).abs() <= RESET_SHIFT_TOLERANCE,
         _ => false,
     };
     let reset_changed = match (prev.resets_at, new.resets_at) {
@@ -129,14 +140,21 @@ fn classify_inner(prev: &WindowState, new: &WindowState, now: i64, metered: bool
     }
 
     // 3. 额度大幅回落：用于识别“厂商撤销临时重置 / 临时加额”这类外部调整，
-    //    避免把它当作正常消耗、进而误判为消耗过快。只在两次采样间隔较短时判断。
-    if !metered && gain <= -FULL_JUMP && !prev_expired && elapsed <= PENDING_TTL {
+    //    避免把它当作正常消耗、进而误判为消耗过快。只在两次采样间隔较短且重置时间已知时判断
+    //    （缺少重置时间时无法区分正常消耗与外部调整）。
+    if !metered
+        && gain <= -FULL_JUMP
+        && !prev_expired
+        && prev.resets_at.is_some()
+        && new.resets_at.is_some()
+        && elapsed <= PENDING_TTL
+    {
         return Some(Anomaly {
             kind: AnomalyKind::QuotaDrop,
             title: "额度大幅回落".into(),
             detail: format!(
-                "未到重置时间，剩余额度 {:.1}% → {:.1}%（{:.1} 个百分点），疑似临时额度调整撤销。",
-                prev.remaining, new.remaining, gain
+                "未到重置时间，剩余额度 {:.1}% → {:.1}%（{} 个百分点），疑似临时额度调整撤销。",
+                prev.remaining, new.remaining, fmt_gain(gain)
             ),
         });
     }
@@ -147,8 +165,8 @@ fn classify_inner(prev: &WindowState, new: &WindowState, now: i64, metered: bool
             kind: AnomalyKind::EarlyReset,
             title: "疑似提前重置".into(),
             detail: format!(
-                "重置时间提前：{} → {}，剩余额度 {:.1}% → {:.1}%（+{:.1} 个百分点）。",
-                fmt_ts(prev.resets_at), fmt_ts(new.resets_at), prev.remaining, new.remaining, gain
+                "重置时间提前：{} → {}，剩余额度 {:.1}% → {:.1}%（{} 个百分点）。",
+                fmt_ts(prev.resets_at), fmt_ts(new.resets_at), prev.remaining, new.remaining, fmt_gain(gain)
             ),
         });
     }
@@ -157,8 +175,8 @@ fn classify_inner(prev: &WindowState, new: &WindowState, now: i64, metered: bool
             kind: AnomalyKind::EarlyReset,
             title: "疑似提前重置 / 额度完全恢复".into(),
             detail: format!(
-                "未到重置时间，剩余额度 {:.1}% → {:.1}%（+{:.1} 个百分点），重置时间 {}。",
-                prev.remaining, new.remaining, gain,
+                "未到重置时间，剩余额度 {:.1}% → {:.1}%（{} 个百分点），重置时间 {}。",
+                prev.remaining, new.remaining, fmt_gain(gain),
                 if reset_changed { format!("{} → {}", fmt_ts(prev.resets_at), fmt_ts(new.resets_at)) } else { "未变".into() }
             ),
         });
@@ -168,8 +186,8 @@ fn classify_inner(prev: &WindowState, new: &WindowState, now: i64, metered: bool
             kind: AnomalyKind::PartialRecovery,
             title: "部分额度恢复".into(),
             detail: format!(
-                "剩余额度 {:.1}% → {:.1}%（+{:.1} 个百分点），重置时间未变。",
-                prev.remaining, new.remaining, gain
+                "剩余额度 {:.1}% → {:.1}%（{} 个百分点），重置时间未变。",
+                prev.remaining, new.remaining, fmt_gain(gain)
             ),
         });
     }
@@ -192,6 +210,9 @@ pub struct Pending {
     pub baseline_remaining: f64,
     pub baseline_resets_at: Option<i64>,
     pub baseline_window_minutes: Option<i64>,
+    /// 基线采样的时间戳；pending 被拒后用它作为比较基线，避免把抖动采样当基线或吞掉新异常
+    #[serde(default)]
+    pub baseline_captured_at: Option<i64>,
     pub observed_remaining: f64,
     pub observed_resets_at: Option<i64>,
     pub observed_at: i64,
@@ -225,11 +246,22 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
     let mut events = Vec::new();
     let mut needs_recheck = false;
 
+    // 模拟 / 手动数据不是真实采集：不参与异常检测，不产生事件与系统通知（见 AGENTS 红线）。
+    if !snap.is_real {
+        return Analysis { events, needs_recheck };
+    }
+
     // 账户切换：以池级 account_hint 比较。机场套餐的 account_hint 是「已用 / 总额」用量摘要，
     // 每次用量变化都会变，不代表账户切换，跳过。
-    if snap.platform != crate::models::PLATFORM_CLASH {
-    if let (Some(prev), Some(cur)) = (prev_account_hint, snap.account_hint.as_deref()) {
-        if !prev.is_empty() && !cur.is_empty() && prev != cur && !store.has_recent_event(&snap.platform, &snap.pool_id, "account_switch", None, now - 3600) {
+    let account_changed = snap.platform != crate::models::PLATFORM_CLASH
+        && matches!(
+            (prev_account_hint, snap.account_hint.as_deref()),
+            (Some(prev), Some(cur)) if !prev.is_empty() && !cur.is_empty() && prev != cur
+        );
+    if account_changed {
+        let prev = prev_account_hint.unwrap_or_default();
+        let cur = snap.account_hint.as_deref().unwrap_or_default();
+        if !store.has_recent_event(&snap.platform, &snap.pool_id, "account_switch", None, now - 3600) {
             events.push(NewEvent {
                 platform: snap.platform.clone(),
                 pool_id: snap.pool_id.clone(),
@@ -240,7 +272,12 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
                 notify: true,
             });
         }
-    }
+        // 上一账户的采样与 pending 不能作为新账户的基线：清掉待确认状态，本轮跳过窗口异常比较，
+        // 避免账户间剩余额度差异被误报为部分恢复 / 提前重置 / 额度回落。
+        for w in &snap.windows {
+            store.delete_kv(&pending_key(&snap.platform, &snap.pool_id, &w.kind));
+        }
+        return Analysis { events, needs_recheck };
     }
 
     for w in &snap.windows {
@@ -248,7 +285,9 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
         let pending: Option<Pending> = store.get_kv(&key).and_then(|s| serde_json::from_str(&s).ok());
         let prev = store.last_sample_before(&snap.platform, &snap.pool_id, &w.kind, now - 60 * 86400, snap.captured_at);
 
-        let mut rejected_pending = false;
+        // pending 被拒（视为接口抖动）时，改用 pending 记录的抖动前基线做本轮比较：
+        // 既不拿抖动值当基线（避免反向误报），也不吞掉本次采样上的真实新异常。
+        let mut rejected_baseline: Option<(f64, Option<i64>, Option<i64>, i64)> = None;
         if let Some(p) = pending {
             let same_resets = match (p.observed_resets_at, w.resets_at) {
                 (Some(a), Some(b)) => (a - b).abs() <= RESET_SHIFT_TOLERANCE,
@@ -273,22 +312,31 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
                 });
                 continue; // 已确认的异常不再与上一采样重复比较
             }
-            // 未被确认：视为接口抖动，丢弃；继续按常规比较（可能与 last 相同，不产生事件）
-            rejected_pending = true;
+            // 未被确认：视为接口抖动，丢弃 pending；有基线时间戳时继续按基线比较
+            match p.baseline_captured_at {
+                Some(at) => {
+                    rejected_baseline = Some((
+                        p.baseline_remaining,
+                        p.baseline_resets_at,
+                        p.baseline_window_minutes,
+                        at,
+                    ));
+                }
+                None => continue, // 旧格式 pending 缺少基线时间，保守跳过本轮
+            }
         }
 
-        // 刚丢弃一次未确认的抖动后，不再拿抖动值当基线比较，避免把回落误判成额度调整。
-        if rejected_pending {
-            continue;
-        }
-
-        // 上一次采样严格早于本次（last_sample_before 已保证），无需再防同一秒的重复比较
-        let Some(prev) = prev else { continue };
-        let prev_state = WindowState {
-            remaining: prev.remaining_percent,
-            resets_at: prev.resets_at,
-            window_minutes: prev.window_minutes,
-            captured_at: prev.captured_at,
+        let prev_state = if let Some((remaining, resets_at, window_minutes, captured_at)) = rejected_baseline {
+            WindowState { remaining, resets_at, window_minutes, captured_at }
+        } else {
+            // 上一次采样严格早于本次（last_sample_before 已保证），无需再防同一秒的重复比较
+            let Some(prev) = prev else { continue };
+            WindowState {
+                remaining: prev.remaining_percent,
+                resets_at: prev.resets_at,
+                window_minutes: prev.window_minutes,
+                captured_at: prev.captured_at,
+            }
         };
         let new_state = WindowState {
             remaining: w.remaining_percent,
@@ -308,9 +356,10 @@ pub fn analyze_snapshot(store: &Store, snap: &PoolSnapshot, prev_account_hint: O
                     pool_id: snap.pool_id.clone(),
                     window_kind: w.kind.clone(),
                     kind: a.kind.as_str().to_string(),
-                    baseline_remaining: prev.remaining_percent,
-                    baseline_resets_at: prev.resets_at,
-                    baseline_window_minutes: prev.window_minutes,
+                    baseline_remaining: prev_state.remaining,
+                    baseline_resets_at: prev_state.resets_at,
+                    baseline_window_minutes: prev_state.window_minutes,
+                    baseline_captured_at: Some(prev_state.captured_at),
                     observed_remaining: w.remaining_percent,
                     observed_resets_at: w.resets_at,
                     observed_at: now,
@@ -390,6 +439,27 @@ mod tests {
     }
 
     #[test]
+    fn expired_rolling_window_reset_is_normal_reset() {
+        // 滚动 5 小时窗口空闲一个周期后重新使用：上一重置时间已过期，
+        // 新重置时间位移恰好约等于经过时间，不能误判为自然滚动而漏掉正常重置
+        let prev = WindowState {
+            remaining: 5.0,
+            resets_at: Some(NOW - 3600),
+            window_minutes: Some(300),
+            captured_at: NOW - 6 * 3600,
+        };
+        let new = WindowState {
+            remaining: 100.0,
+            resets_at: Some(NOW + 5 * 3600),
+            window_minutes: Some(300),
+            captured_at: NOW,
+        };
+        let a = classify(&prev, &new, NOW).unwrap();
+        assert_eq!(a.kind, AnomalyKind::NormalReset);
+        assert!(a.kind.notify());
+    }
+
+    #[test]
     fn partial_recovery_small_jump() {
         let prev = st(42.0, Some(NOW + 3 * 86400), Some(10080));
         let new = st(52.0, Some(NOW + 3 * 86400), Some(10080));
@@ -462,6 +532,43 @@ mod tests {
         let next = clash_snap(NOW, 79.0, "11.00 / 200 GB");
         let a = analyze_snapshot(&store, &next, Some("10.00 / 200 GB"), NOW);
         assert!(a.events.iter().all(|e| e.kind != "account_switch"), "clash 用量摘要变化不应报账户切换");
+    }
+
+    #[test]
+    fn account_switch_skips_window_classification_and_clears_pending() {
+        let store = Store::open_memory().unwrap();
+        let reset = NOW + 5 * 86400;
+        // 旧账户：基线 40%，且有一条待确认的异常
+        store.save_pool_snapshot(&snap(NOW - 300, 40.0, reset, Some("acct-a")));
+        store.set_kv(&pending_key("codex", "codex:codex", "weekly"), "{}");
+        // 新账户剩余 90%：只应报账户切换，不应再报部分恢复/提前重置，也不应保留旧 pending
+        let a = analyze_snapshot(&store, &snap(NOW, 90.0, reset, Some("acct-b")), Some("acct-a"), NOW);
+        assert_eq!(a.events.len(), 1);
+        assert_eq!(a.events[0].kind, "account_switch");
+        assert!(!a.needs_recheck);
+        assert!(store.get_kv(&pending_key("codex", "codex:codex", "weekly")).is_none());
+    }
+
+    #[test]
+    fn non_real_snapshots_never_produce_events() {
+        let store = Store::open_memory().unwrap();
+        // 模拟数据跨过周期边界：即使额度从 10% 恢复到 100%，也不产生重置事件或通知
+        let mut prev = snap(NOW - 300, 10.0, NOW - 60, None);
+        prev.source = "mock".into();
+        prev.is_real = false;
+        store.save_pool_snapshot(&prev);
+        let mut next = snap(NOW, 100.0, NOW - 60 + 300 * 60, None);
+        next.source = "mock".into();
+        next.is_real = false;
+        let a = analyze_snapshot(&store, &next, None, NOW);
+        assert!(a.events.is_empty());
+        assert!(!a.needs_recheck);
+        // 手动输入同样不参与异常检测
+        let mut manual = snap(NOW, 100.0, NOW + 3600, None);
+        manual.source = "manual".into();
+        manual.is_real = false;
+        manual.windows[0].resets_at = Some(NOW + 3600);
+        assert!(analyze_snapshot(&store, &manual, None, NOW).events.is_empty());
     }
 
     fn snap(now: i64, remaining: f64, resets: i64, account: Option<&str>) -> PoolSnapshot {
@@ -567,5 +674,39 @@ mod tests {
         assert_eq!(a.kind, AnomalyKind::QuotaDrop);
         assert!(a.kind.needs_confirmation());
         assert!(a.kind.notify());
+        // 重置时间未知时无法区分正常消耗与外部调整，不报额度回落
+        let unknown_prev = st(80.0, None, Some(10080));
+        let unknown_new = st(50.0, None, Some(10080));
+        assert!(classify(&unknown_prev, &unknown_new, NOW).is_none());
+    }
+
+    #[test]
+    fn early_reset_detail_formats_negative_gain_without_double_sign() {
+        let prev = st(40.0, Some(NOW + 4 * 86400), Some(10080));
+        let new = st(25.0, Some(NOW + 2 * 86400), Some(10080));
+        let a = classify(&prev, &new, NOW).unwrap();
+        assert_eq!(a.kind, AnomalyKind::EarlyReset);
+        assert!(a.detail.contains("（-15.0 个百分点）"), "{}", a.detail);
+        assert!(!a.detail.contains("+-"), "{}", a.detail);
+    }
+
+    #[test]
+    fn rejected_pending_compares_against_baseline_and_keeps_new_anomaly() {
+        let store = Store::open_memory().unwrap();
+        let reset = NOW + 5 * 86400;
+        // 基线 40%
+        store.save_pool_snapshot(&snap(NOW - 300, 40.0, reset, Some("…a")));
+        // 抖动到 95% → 进入 pending
+        let a1 = analyze_snapshot(&store, &snap(NOW, 95.0, reset, Some("…a")), Some("…a"), NOW);
+        assert!(a1.events.is_empty() && a1.needs_recheck);
+        store.save_pool_snapshot(&snap(NOW, 95.0, reset, Some("…a")));
+        // 下一采样既不是 95%（拒掉 pending），也不是基线 40%，而是 15%：
+        // 相对基线的真实回落不能被吞掉，应生成新的 pending
+        let a2 = analyze_snapshot(&store, &snap(NOW + 15, 15.0, reset, Some("…a")), Some("…a"), NOW + 15);
+        assert!(a2.events.is_empty());
+        assert!(a2.needs_recheck, "相对基线的新异常应重新进入待确认");
+        let p: Pending = serde_json::from_str(&store.get_kv(&pending_key("codex", "codex:codex", "weekly")).unwrap()).unwrap();
+        assert_eq!(p.kind, "quota_drop");
+        assert_eq!(p.baseline_remaining, 40.0);
     }
 }

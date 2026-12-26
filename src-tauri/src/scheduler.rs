@@ -46,9 +46,22 @@ async fn run_integrity_check(app: &AppHandle, state: &Arc<AppState>, startup: bo
         Ok(v) => v,
         Err(e) => Err(format!("检查任务异常结束：{e}")),
     };
-    // 未通过时先自愈：流量表是可丢弃的采样数据，直接重建并 REINDEX，再复查一次。
-    // 这样常见的「流量表 / 索引损坏」能在启动或周期检查时自动恢复，不必等人工处理。
-    if verdict.is_err() {
+    // 未通过且问题只出在流量表 / 其索引时先自愈：流量表是可丢弃的采样数据，直接重建并 REINDEX，再复查一次。
+    // 其他表（额度历史 / 情报 / 设置）的损坏不能靠删流量表掩盖，保留错误让界面提示用户备份。
+    let traffic_bad = if verdict.is_err() {
+        let st_check = Arc::clone(state);
+        tauri::async_runtime::spawn_blocking(move || !st_check.store.traffic_tables_healthy())
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if verdict.is_err() && !traffic_bad {
+        if let Err(msg) = &verdict {
+            crate::log::warning!("数据库完整性检查未通过（非流量表问题，不做自动重建）：{msg}");
+        }
+    }
+    if traffic_bad {
         let st2 = Arc::clone(state);
         let healed = tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
             st2.store.repair_traffic_tables().map_err(|e| e.to_string())?;
@@ -133,50 +146,68 @@ pub fn spawn(app: AppHandle, state: Arc<AppState>) {
         // 先确认库是完好的，再开始写入
         run_integrity_check(&app, &state, true).await;
         let mut next_integrity_check = now_ts() + INTEGRITY_CHECK_INTERVAL_SECS;
-        // 启动后立即执行第一轮采集（不消耗额度，均为只读状态查询）
+        // 启动后立即执行第一轮采集（不消耗额度，均为只读状态查询）。
+        // 每轮放在独立任务里执行：单轮内出现 panic 只会结束该任务，不会让整个调度循环永久停摆。
         loop {
-            if now_ts() >= next_integrity_check {
-                run_integrity_check(&app, &state, false).await;
-                next_integrity_check = now_ts() + INTEGRITY_CHECK_INTERVAL_SECS;
+            let a = app.clone();
+            let s = Arc::clone(&state);
+            let nic = next_integrity_check;
+            match tauri::async_runtime::spawn(async move { cycle_once(a, s, nic).await }).await {
+                Ok(v) => next_integrity_check = v,
+                Err(e) => {
+                    crate::log::warning!("调度循环本轮异常结束，5 秒后继续：{e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                }
             }
-            if let Some(notices) = state.run_provider_cycle_if_due().await {
-                dispatch_anomaly_notices(&app, &state, &notices);
-                let _ = app.emit("qr://updated", ());
-            }
-            if let Some(new_items) = state.run_intel_cycle_if_due().await {
-                dispatch_intel_notices(&app, &state, &new_items);
-                let _ = app.emit("qr://updated", ());
-            }
-
-            // 计算下一次唤醒时间：直接睡到下一个到期点；设置变化由 state.wake 唤醒。
-            // 瞬时网络错误会安排比常规间隔更早的 retry_at（见 engine::retry_delay_secs），
-            // 所以也要把退避重试时间纳入唤醒点，不能只按 last_cycle + 间隔睡。
-            let now = now_ts();
-            let settings = state.settings();
-            let (last_p, last_i, recheck, retries) = {
-                let rt = state.runtime.lock().unwrap();
-                let retries: Vec<i64> = rt.backoff.values().map(|b| b.retry_at).collect();
-                (rt.last_provider_cycle_at, rt.last_intel_cycle_at, rt.recheck_at, retries)
-            };
-            let mut next: Option<i64> = None;
-            let mut push = |t: i64| {
-                next = Some(next.map(|n| n.min(t)).unwrap_or(t));
-            };
-            if let Some(t) = last_p {
-                push(t + settings.refresh_provider_minutes as i64 * 60);
-            }
-            if let Some(t) = last_i {
-                push(t + settings.refresh_intel_minutes as i64 * 60);
-            }
-            if let Some(t) = recheck {
-                push(t);
-            }
-            for t in retries {
-                push(t);
-            }
-            let next = next.unwrap_or(now + 60);
-            let wait = (next - now).clamp(1, 240 * 60) as u64;
-            crate::engine::sleep_or_wake(&state, wait).await;
         }
     });
+}
+
+/// 调度主循环的一轮：按需做完整性检查、到期采集、计算下次唤醒时间并等待。
+/// 返回更新后的下次完整性检查时间，交给外层循环在 panic 隔离后继续使用。
+async fn cycle_once(app: AppHandle, state: Arc<AppState>, mut next_integrity_check: i64) -> i64 {
+    if now_ts() >= next_integrity_check {
+        run_integrity_check(&app, &state, false).await;
+        next_integrity_check = now_ts() + INTEGRITY_CHECK_INTERVAL_SECS;
+    }
+    if let Some(notices) = state.run_provider_cycle_if_due().await {
+        dispatch_anomaly_notices(&app, &state, &notices);
+        let _ = app.emit("qr://updated", ());
+    }
+    if let Some(new_items) = state.run_intel_cycle_if_due().await {
+        dispatch_intel_notices(&app, &state, &new_items);
+        let _ = app.emit("qr://updated", ());
+    }
+
+    // 计算下一次唤醒时间：直接睡到下一个到期点；设置变化由 state.wake 唤醒。
+    // 瞬时网络错误会安排比常规间隔更早的 retry_at（见 engine::retry_delay_secs），
+    // 所以也要把退避重试时间纳入唤醒点，不能只按 last_cycle + 间隔睡。
+    let now = now_ts();
+    let settings = state.settings();
+    let (last_p, last_i, recheck, retries) = {
+        let rt = state.runtime.lock().unwrap();
+        let retries: Vec<i64> = rt.backoff.values().map(|b| b.retry_at).collect();
+        (rt.last_provider_cycle_at, rt.last_intel_cycle_at, rt.recheck_at, retries)
+    };
+    let mut next: Option<i64> = None;
+    let mut push = |t: i64| {
+        next = Some(next.map(|n| n.min(t)).unwrap_or(t));
+    };
+    if let Some(t) = last_p {
+        push(t + settings.refresh_provider_minutes as i64 * 60);
+    }
+    if let Some(t) = last_i {
+        push(t + settings.refresh_intel_minutes as i64 * 60);
+    }
+    if let Some(t) = recheck {
+        push(t);
+    }
+    for t in retries {
+        push(t);
+    }
+    push(next_integrity_check);
+    let next = next.unwrap_or(now + 60);
+    let wait = (next - now).clamp(1, 240 * 60) as u64;
+    crate::engine::sleep_or_wake(&state, wait).await;
+    next_integrity_check
 }

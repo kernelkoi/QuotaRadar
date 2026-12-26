@@ -1,6 +1,8 @@
-// 机场套餐每日额度序列：把后端的每日明细整理成「计划 / 实际累计 / 预测」三条线。
+// 机场套餐每日额度序列：把后端的每日明细整理成「计划 / 实际累计 / 预测」三条线，
+// 并按固定每日理想预算（clashBudget）标出每天的用量是否超预算。
 // 纯函数，便于 node:test 直接执行。
 import type { QuotaDailyView } from '../types.ts';
+import { budgetDelta, fmtBudgetBytes } from '../clashBudget.ts';
 
 export const GB = 1024 ** 3;
 
@@ -171,4 +173,33 @@ export function dateTicks(startTs: number, endTs: number, max = 7): { ts: number
     out.push({ ts: endTs, label: `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` });
   }
   return out;
+}
+
+export type DayBudgetState = 'over' | 'within' | 'unknown';
+
+/** 某天的用量是否超过固定每日理想预算；没有明细或没有可靠预算时为 unknown */
+export function dayBudgetState(day: Pick<DailyTimelineDay, 'dayBytes'>, budgetBytes: number | null): DayBudgetState {
+  if (budgetBytes === null || !(budgetBytes > 0) || day.dayBytes === null) return 'unknown';
+  return day.dayBytes > budgetBytes ? 'over' : 'within';
+}
+
+/** 某天相对固定理想预算的差额文案：超用 X / 结余 X / 与理想持平；无明细或无预算时为 null */
+export function dayBudgetText(
+  dayBytes: number | null,
+  budgetBytes: number | null
+): { text: string; tone: 'ok' | 'warn' | 'muted' } | null {
+  if (dayBytes === null || budgetBytes === null || !(budgetBytes > 0)) return null;
+  const d = budgetDelta(budgetBytes - dayBytes);
+  if (d.state === 'even') return { text: '与理想持平', tone: 'muted' };
+  return d.state === 'under' ? { text: `结余 ${fmtBudgetBytes(d.bytes)}`, tone: 'ok' } : { text: `超用 ${fmtBudgetBytes(-d.bytes)}`, tone: 'warn' };
+}
+
+/** 每日用量面板的纵轴上限（字节）：覆盖预算参考线与最大单日用量，并留出约 15% 的顶部空间；没有可画的数据时为 0 */
+export function dailyAxisMax(days: Pick<DailyTimelineDay, 'dayBytes'>[], budgetBytes: number | null): number {
+  let max = 0;
+  for (const d of days) {
+    if (d.dayBytes !== null && Number.isFinite(d.dayBytes) && d.dayBytes > max) max = d.dayBytes;
+  }
+  if (budgetBytes !== null && Number.isFinite(budgetBytes) && budgetBytes > max) max = budgetBytes;
+  return max > 0 ? max * 1.15 : 0;
 }

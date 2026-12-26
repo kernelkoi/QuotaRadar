@@ -46,14 +46,7 @@ fn show_main(app: &AppHandle) {
     };
     let app2 = app.clone();
     tauri::async_runtime::spawn(async move {
-        let due = {
-            let rt = st.runtime.lock().unwrap();
-            rt.last_provider_cycle_at
-                .map(|t| engine::now_ts() - t >= 15)
-                .unwrap_or(true)
-        };
-        if due {
-            let notices = st.run_provider_cycle().await;
+        if let Some(notices) = st.refresh_provider_on_show().await {
             crate::scheduler::dispatch_anomaly_notices(&app2, &st, &notices);
             let _ = app2.emit("qr://updated", ());
         }
@@ -144,8 +137,11 @@ pub fn run() {
             app.manage(state.clone());
             // 开机自启以已保存的设置为准：每次启动对齐一次，程序移动 / 重装后登记的启动命令失效也能自动修复
             let name = autostart::app_name(&app.config().identifier);
-            if let Err(e) = autostart::sync(&name, state.settings().autostart) {
-                log::warning!("{e}");
+            // 设置读库失败时内存里是默认值（autostart=false），不能据此删掉已登记的自启项
+            if state.settings_readable {
+                if let Err(e) = autostart::sync(&name, state.settings().autostart) {
+                    log::warning!("{e}");
+                }
             }
             setup_tray(app.handle())?;
             scheduler::spawn(app.handle().clone(), state);

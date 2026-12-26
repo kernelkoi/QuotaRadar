@@ -87,7 +87,11 @@ fn snapshot_from(profiles: &ProfilesFile, now: i64) -> Option<PoolSnapshot> {
     let item = pick_item(profiles)?;
     let extra = item.extra?;
     let total = extra.total.filter(|t| *t > 0)?;
-    let used = extra.upload.unwrap_or(0).max(0) + extra.download.unwrap_or(0).max(0);
+    let used = extra
+        .upload
+        .unwrap_or(0)
+        .max(0)
+        .saturating_add(extra.download.unwrap_or(0).max(0));
     let used_percent = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
     let remaining_percent = (100.0 - used_percent).clamp(0.0, 100.0);
     let expire = extra.expire.filter(|e| *e > 0);
@@ -149,7 +153,10 @@ fn snapshot_from_panel(sub: &PanelSubscribe, uid: Option<&str>, now: i64) -> Opt
     let used = sub.used_bytes.max(0);
     let used_percent = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
     let remaining_percent = (100.0 - used_percent).clamp(0.0, 100.0);
-    let expire = sub.next_reset_at.or(sub.expired_at).filter(|e| *e > 0);
+    let expire = sub
+        .next_reset_at
+        .filter(|e| *e > 0)
+        .or(sub.expired_at.filter(|e| *e > 0));
     let name = sub.plan_name.trim();
     let name = if name.is_empty() { "机场订阅" } else { name };
     let suffix = match uid.map(str::trim).filter(|u| !u.is_empty()) {

@@ -119,56 +119,17 @@ export function ratioTooltip(r: RatioEstimate): string {
   return `按本机 ${ratioDays(r)} 天历史采样估算 · 约 ${ratioWindowsPerWeek(r).toFixed(1)} 个/周${ratioRangeSuffix(r)}`;
 }
 
-/** 机场套餐每日可用额度估算：剩余额度按剩余天数平摊，附已用占比 */
-export interface ClashDailyAvg {
-  perDayBytes: number;
-  remainingBytes: number;
-  totalBytes: number;
-  usedBytes: number;
-  daysLeft: number;
-  /** 已用额度占比（0..100） */
-  usedPct: number;
-  /** 今天已用流量（字节）；没有今天的每日明细时为 null */
-  todayUsedBytes: number | null;
-  /** 今天已用占当天平均可用的百分比；无今日数据时或平均可用为 0 时为 null */
-  todayPct: number | null;
-  /** 当天平均可用扣掉今天已用后的剩余（不小于 0）；无今日数据时为 null */
-  todayRemainingBytes: number | null;
-}
-
-/** 机场套餐：当天平均可用额度 = 剩余额度 ÷ 剩余天数；缺额度、缺到期时间或已到期时返回 null */
-export function clashDailyAvg(pool: PoolView, now: number): ClashDailyAvg | null {
-  const s = pool.snapshot;
-  if (s.platform !== 'clash') return null;
-  const total = s.total_bytes;
-  const used = s.used_bytes;
-  if (total === null || total === undefined || used === null || used === undefined || total <= 0) return null;
-  const resetsAt = s.windows[0]?.resets_at ?? null;
-  if (!resetsAt) return null;
-  const left = resetsAt - now;
-  if (left <= 0) return null;
-  const daysLeft = left / 86400;
-  const remainingBytes = Math.max(0, total - used);
-  const perDayBytes = remainingBytes / daysLeft;
-  const todayUsedBytes = pool.today_used_bytes ?? null;
-  return {
-    perDayBytes,
-    remainingBytes,
-    totalBytes: total,
-    usedBytes: used,
-    daysLeft,
-    usedPct: Math.min(100, Math.max(0, (used / total) * 100)),
-    todayUsedBytes,
-    todayPct: todayUsedBytes !== null && perDayBytes > 0 ? (todayUsedBytes / perDayBytes) * 100 : null,
-    todayRemainingBytes: todayUsedBytes !== null ? Math.max(0, perDayBytes - todayUsedBytes) : null,
-  };
+/** 字节额度的数值与单位拆分（机场套餐）：< 1 GB 用 MB（取整），≥ 10 GB 保留 1 位小数，否则 2 位 */
+export function quotaBytesParts(bytes: number): { value: string; unit: 'MB' | 'GB' } {
+  const GB = 1024 ** 3;
+  if (bytes < GB) return { value: (bytes / (1024 ** 2)).toFixed(0), unit: 'MB' };
+  return { value: (bytes / GB).toFixed(bytes >= 10 * GB ? 1 : 2), unit: 'GB' };
 }
 
 /** 字节额度文案（机场套餐）：≥1 GB 用 GB，否则 MB */
 export function fmtQuotaBytes(bytes: number): string {
-  const GB = 1024 ** 3;
-  if (bytes < GB) return `${(bytes / (1024 ** 2)).toFixed(0)} MB`;
-  return `${(bytes / GB).toFixed(bytes >= 10 * GB ? 1 : 2)} GB`;
+  const p = quotaBytesParts(bytes);
+  return `${p.value} ${p.unit}`;
 }
 
 /** 套餐总额度文案：整数 GB 不带小数（200 GB），否则保留 1 位（100.5 GB） */
@@ -177,96 +138,4 @@ export function fmtQuotaTotal(bytes: number): string {
   if (bytes < GB) return `${(bytes / (1024 ** 2)).toFixed(0)} MB`;
   const s = (bytes / GB).toFixed(bytes >= 10 * GB ? 1 : 2);
   return `${s.replace(/\.0+$/, '')} GB`;
-}
-
-/** 套餐已用文案：已用 113.9 GB / 200 GB（56.9%） */
-export function clashUsedLabel(c: ClashDailyAvg): string {
-  return `已用 ${fmtQuotaBytes(c.usedBytes)} / ${fmtQuotaTotal(c.totalBytes)}（${c.usedPct.toFixed(1)}%）`;
-}
-
-/** 今日已用文案：今日已用 2.55 GB / 6.89 GB（37.0%） */
-export function clashTodayLabel(c: ClashDailyAvg): string {
-  if (c.todayUsedBytes === null) return '今日已用 —（暂无今日明细）';
-  const pct = c.todayPct !== null ? `（${c.todayPct.toFixed(1)}%）` : '';
-  return `今日已用 ${fmtQuotaBytes(c.todayUsedBytes)} / ${fmtQuotaBytes(c.perDayBytes)}${pct}`;
-}
-
-/** 今日消耗状态：按今日已用占当天平均可用判定 */
-export function clashTodayStatus(c: ClashDailyAvg): { label: string; tone: 'ok' | 'warn' | 'bad' | 'muted' } {
-  if (c.todayPct === null) return { label: '暂无明细', tone: 'muted' };
-  if (c.todayPct <= 100) return { label: '正常', tone: 'ok' };
-  if (c.todayPct <= 130) return { label: '今日偏快', tone: 'warn' };
-  return { label: '今日超量', tone: 'bad' };
-}
-
-/** 机场卡片「当天平均可用」大数字与单位拆开，便于分别排版 */
-export function clashPerDayParts(c: ClashDailyAvg): { value: string; unit: string } {
-  const GB = 1024 ** 3;
-  if (c.perDayBytes < GB) {
-    return { value: (c.perDayBytes / (1024 ** 2)).toFixed(0), unit: 'MB/天' };
-  }
-  return { value: (c.perDayBytes / GB).toFixed(c.perDayBytes >= 10 * GB ? 1 : 2), unit: 'GB/天' };
-}
-
-/** 机场卡片「当天平均可用」悬停说明：计算口径 */
-export function clashDailyTooltip(c: ClashDailyAvg): string {
-  return `剩余 ${fmtQuotaBytes(c.remainingBytes)} ÷ 剩余 ${c.daysLeft.toFixed(1)} 天，按到期前每天平均可用估算`;
-}
-
-/** 机场套餐今日差额：当天平均可用 − 今日已用；正数为今日剩余，负数为今日超支 */
-export interface ClashTodayDelta {
-  bytes: number;
-  over: boolean;
-  text: string;
-}
-
-export function clashTodayDelta(c: ClashDailyAvg): ClashTodayDelta | null {
-  if (c.todayUsedBytes === null) return null;
-  const diff = c.perDayBytes - c.todayUsedBytes;
-  const over = diff < -0.5 * 1024 ** 2;
-  const bytes = Math.abs(diff);
-  return { bytes, over, text: over ? `今日超支 ${fmtQuotaBytes(bytes)}` : `今日剩余 ${fmtQuotaBytes(bytes)}` };
-}
-
-/** 机场套餐累计差额：理想累计已用 − 实际已用；正数表示还可以多用，负数表示已超出理想 */
-export interface ClashIdealDelta {
-  progressPct: number;
-  idealUsedBytes: number;
-  actualUsedBytes: number;
-  deltaBytes: number;
-  tone: 'ok' | 'warn' | 'muted';
-  text: string;
-}
-
-export function clashIdealDelta(pool: PoolView, now: number): ClashIdealDelta | null {
-  const s = pool.snapshot;
-  if (s.platform !== 'clash') return null;
-  const total = s.total_bytes;
-  const used = s.used_bytes;
-  if (total === null || total === undefined || used === null || used === undefined || total <= 0) return null;
-  const w = pool.windows[0]?.window;
-  const resetsAt = w?.resets_at ?? null;
-  const minutes = w?.window_minutes ?? null;
-  if (!resetsAt || !minutes || minutes <= 0) return null;
-  const start = resetsAt - minutes * 60;
-  if (now < start || now >= resetsAt) return null;
-  const progress = (now - start) / (resetsAt - start);
-  const idealUsed = total * Math.max(0, Math.min(1, progress));
-  const delta = idealUsed - used;
-  const near = Math.abs(delta) < 0.5 * 1024 ** 2;
-  const tone = near ? 'muted' : delta > 0 ? 'ok' : 'warn';
-  const text = near ? '与理想持平' : delta > 0 ? `还可以多用 ${fmtQuotaBytes(delta)}` : `已多用 ${fmtQuotaBytes(-delta)}`;
-  return {
-    progressPct: progress * 100,
-    idealUsedBytes: idealUsed,
-    actualUsedBytes: used,
-    deltaBytes: delta,
-    tone,
-    text,
-  };
-}
-
-/** 累计差额悬停说明：计算口径与正负含义 */
-export function clashIdealTooltip(d: ClashIdealDelta): string {
-  return `理想已用 ${fmtQuotaBytes(d.idealUsedBytes)}（周期进度 ${d.progressPct.toFixed(1)}%）− 实际已用 ${fmtQuotaBytes(d.actualUsedBytes)}；正数为还可以多用，负数为已超出理想`;
 }

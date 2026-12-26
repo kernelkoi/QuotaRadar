@@ -15,12 +15,12 @@ QuotaRadar 是本地优先的 AI 额度管理与重置情报 Demo：Tauri 2（Ru
 | events | `src-tauri/src/events.rs` | 历史快照对比与异常分类；恢复类异常需二次采样确认（pending 存于 kv 表） |
 | intelligence | `src-tauri/src/intelligence/` | 每个数据源一个文件（`tokenusage.rs`）；按平台返回 `SourceResult`（成功带 `Vec<IntelItem>`、失败带错误信息，一个平台失败不影响其他平台），保留来源与可信度 |
 | storage | `src-tauri/src/storage.rs` | SQLite 表：`kv`、`samples`、`pool_state`、`intel`、`events`、`traffic_minute`、`traffic_host_hour`、`quota_daily`。库文件位于 **LocalAppData**（启动时若本地不存在则从旧 Roaming 位置迁移，`prepare_db_path`）；退出时 `wal_checkpoint(TRUNCATE)` 合并 WAL；`quick_check` 做完整性检查，未通过时自动重建流量表并 `REINDEX` 自愈（`repair_traffic_tables`）。schema 变更要兼容旧库（`CREATE TABLE IF NOT EXISTS` + 迁移）。**不要每次启动无条件删除 `<db>-shm`**：强杀后旧进程可能仍映射着它，删了重建会让新旧映射分叉写坏索引；仅在打开失败时兜底删除重试（`remove_stale_shm`） |
-| scheduler | `src-tauri/src/scheduler.rs` | 后台循环：按设置间隔采集额度/情报、pending 二次采样（15s）、新情报与异常的系统通知。启动时及之后每 6 小时做一次数据库完整性检查，未通过时写日志、界面提示并发一次通知。窗口隐藏到托盘后继续运行 |
+| scheduler | `src-tauri/src/scheduler.rs` | 后台循环：按设置间隔采集额度/情报、pending 二次采样（15s）、新情报与异常的系统通知。启动时及之后每 6 小时做一次数据库完整性检查，未通过时写日志、界面提示并发一次通知；仅当问题出在流量表 / 其索引时才自动重建流量表并 REINDEX 自愈，其他表损坏保留错误提示用户备份。每轮调度在独立任务中执行，单轮 panic 不会让后台循环停摆。窗口隐藏到托盘后继续运行 |
 | engine | `src-tauri/src/engine.rs` | `AppState`（设置、运行时状态、cycle 锁）、采集/情报周期、`Dashboard` / `PlannerView` / `HistoryView`（规划图「近 N 天」跨周期回看，采样按 `planner::group_by_cycle` 分周期）组装。采集连续失败按平台退避（2/4/8 倍间隔，上限取 30 分钟与一个采集间隔中的较大者，手动刷新不受限；网络/本机代理暂不可达这类瞬时错误前 8 次每 30 秒快速重试，调度器会按各平台 `retry_at` 提前唤醒）；保存设置后的即时采集通过 `force_*_cycle` 标记交给调度器执行，不另起任务 |
 | autostart | `src-tauri/src/autostart.rs` | 开机自启：用 `auto-launch` 只登记当前用户的 `HKCU\…\Run` 项（命令为程序路径 + `--autostart`，登录启动时窗口保持隐藏、只在托盘运行）。以设置 `autostart` 为准：`save_settings` 改动时先同步系统、成功才落库；启动时 `sync` 只补缺失或路径失效的登记，不覆盖任务管理器里的禁用。非正式 identifier 的实例自启项另起名称，开发 / 验证实例不会动正式版的登记 |
 | commands | `src-tauri/src/commands.rs` | 暴露给前端的 Tauri 命令（camelCase 参数由 Tauri 映射到 snake_case）。查询/落库类命令一律 `#[tauri::command(async)]` |
 | log / local_time | `src-tauri/src/log.rs`、`local_time.rs` | 滚动文件日志（app_data_dir 下 `quotaradar.log`，超过 512 KB 轮转为 `.log.1`；只记运行诊断，不记凭证）；本地时间格式化（事件详情与日志共用，`time` crate 的 `local-offset`） |
-| UI | `src/` | Vue 3 单页四视图（总览/规划/情报/设置）+ 额度详情页（`views/PoolDetailView.vue`，从总览卡片点入），无路由库、无 UI 框架、图表为自绘 SVG，图标统一用 `components/Icon.vue`。额度池展示辅助在 `present.ts`，图表计算（时间域、时间刻度、采样缺口、按日汇总、跨周期取值）在 `components/chartMath.ts`，悬停定位在 `components/useChartHover.ts`、宽度自适应在 `components/chartWidth.ts`，两个图表组件只负责渲染；规划图的视图选择由 `PlannerView` 持有并按窗口类型记在 localStorage |
+| UI | `src/` | Vue 3 单页四视图（总览/规划/情报/设置）+ 额度详情页（`views/PoolDetailView.vue`，从总览卡片点入），无路由库、无 UI 框架、图表为自绘 SVG，图标统一用 `components/Icon.vue`。额度池展示辅助在 `present.ts`；机场流量的「本期 / 今日」预算与差额在 `clashBudget.ts`（纯函数：固定每日预算 `套餐总量 ÷ 周期天数`，与 AI 规划口径无关，总览 `components/ClashPoolCard.vue`、详情页、规划页共用同一份计算），图表计算（时间域、时间刻度、采样缺口、按日汇总、跨周期取值）在 `components/chartMath.ts`，悬停定位在 `components/useChartHover.ts`、宽度自适应在 `components/chartWidth.ts`，两个图表组件只负责渲染；规划图的视图选择由 `PlannerView` 持有并按窗口类型记在 localStorage |
 
 数据流：`scheduler` → `engine.run_provider_cycle_if_due / run_intel_cycle_if_due` → `providers` / `intelligence` → `storage` → 发出 `qr://updated` 事件 → 前端 `get_dashboard / get_planner / get_intel` 重新拉取（`get_history` 只在规划图切到「近 N 天」时按需调用；额度详情页复用 `get_dashboard` 的数据，不单独请求）。
 
@@ -63,6 +63,7 @@ cd src-tauri && cargo test     # 后端单元测试
 - 代码风格：Rust 2021 + `serde` 派生；函数保持纯逻辑可测试（参考 `planner.rs`、`events::classify`、`providers::codex::parse_rate_limits`）。
 - 新增/修改解析逻辑时：先用真实响应或脱敏 fixture 写测试，再改实现。Codex 协议可用 `codex app-server generate-json-schema --out <dir>` 核对方法名与字段。
 - 修改规划公式时同时更新：`planner.rs` 单元测试、`README.md` 的「规划算法」、`docs/RESEARCH.md` 第 6 节。
+- 修改机场流量预算 / 差额公式时同时更新：`clashBudget.test.ts`、`README.md` 的「规划算法 · 代理流量预算」、`docs/RESEARCH.md` 第 6 节。固定每日预算（`T / D`）、动态的「剩余时间日均可用」（剩余 ÷ 剩余天数）和按周期进度实时变化的本期理想是三个不同的指标，名称与计算不得混用；该口径只用于机场额度池，不套到 Codex / AGY。今日用量只取机场每日明细（机场计费口径），不得用本机代理流量监控的数据替代。
 - 修改异常判定时同步 `events.rs` 测试（至少覆盖：正常重置、提前重置、接口抖动不误报、二次确认成功、账户切换）。
 - 前端类型（`src/types.ts`）需与 Rust 序列化结构一致；字段改名时两端一起改。
 - 新增 Tauri 命令需在 `lib.rs` 的 `generate_handler!` 注册；新增权限需改 `src-tauri/capabilities/default.json`。查询/落库类命令必须声明为 `#[tauri::command(async)]` 或 `async fn`：同步命令在主线程内联执行，SQLite 操作会阻塞窗口消息循环。
@@ -85,6 +86,7 @@ cd src-tauri && cargo test     # 后端单元测试
 7. 检查 `%APPDATA%\dev.quotaradar.app\quotaradar.db` 正常写入，`quotaradar.log` 已生成。
 8. 规划图：周额度默认「全周期」，x 轴按自然日标注；切「近 N 天」能跨周期显示并在重置处有竖线；程序未运行的时段标「未采集」，两端剩余相同的空档是实线平线、不同的是虚线；历史记录表按天汇总。5 小时额度仍默认「最近」、列出最近采样。
 9. 设置里打开「开机自动启动」并保存：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下出现本程序的启动项；关闭后该项消失。带 `--autostart` 启动时不弹出窗口、托盘图标在；正常启动时窗口照常显示。
+10. 机场套餐卡片：总览为「本期流量 / 今日流量」双栏，两栏各有理想值与各自独立的差额；今日理想预算 = 套餐总量 ÷ 周期天数，同一周期内全天固定；今日超预算时进度条封顶但比例照实显示（如 123%）；没有今日明细时显示「暂无今日明细」而不是 0；预算无法计算时理想值记为「—」、差额标签说明原因，不在同一行重复「暂无法计算」；套餐耗尽时红色优先提示「套餐流量已用尽」。详情页的套餐概况 / 本期 / 今日三节与每日图表的固定预算参考线口径一致。
 
 ## 后续维护提示
 

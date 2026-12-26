@@ -72,6 +72,10 @@ pub struct AppState {
     settings: RwLock<Settings>,
     pub runtime: Mutex<RuntimeState>,
     pub cycle_lock: tokio::sync::Mutex<()>,
+    /// 流量采样互斥：调度器与手动刷新可能同时触发，避免重复计算 /traffic 差值
+    pub traffic_sample_lock: tokio::sync::Mutex<()>,
+    /// 启动时 settings 是否成功从数据库读出：读库失败时为 false，此时不能用默认值覆盖库里的设置
+    pub settings_readable: bool,
     pub wake: tokio::sync::Notify,
 }
 
@@ -85,15 +89,22 @@ impl AppState {
             }
             store.delete_kv("intel_first_sync_done");
         }
-        let mut settings: Settings = match store.get_kv("settings").as_deref().map(serde_json::from_str::<Settings>) {
-            // 字段缺失由 serde(default) 兜底；走到这里说明 JSON 本身无法解析，只能回退默认值
-            Some(Err(e)) => {
-                crate::log::warning!("设置解析失败，已回退默认值：{e}");
-                Settings::default()
-            }
-            Some(Ok(s)) => s,
-            None => Settings::default(),
-        };
+        let (mut settings, settings_readable): (Settings, bool) =
+            match store.get_kv_checked("settings") {
+                Err(e) => {
+                    crate::log::warning!("读取设置失败，暂用默认值且不覆盖库内设置：{e}");
+                    (Settings::default(), false)
+                }
+                Ok(Some(raw)) => match serde_json::from_str::<Settings>(&raw) {
+                    // 字段缺失由 serde(default) 兜底；走到这里说明 JSON 本身无法解析，只能回退默认值
+                    Ok(s) => (s, true),
+                    Err(e) => {
+                        crate::log::warning!("设置解析失败，已回退默认值：{e}");
+                        (Settings::default(), true)
+                    }
+                },
+                Ok(None) => (Settings::default(), true),
+            };
         // 与保存时共用同一套校验：旧版本的 system 主题在此迁移为浅色，手改过的非法值也不会进入运行时
         sanitize_settings(&mut settings);
         let client = reqwest::Client::builder()
@@ -112,6 +123,8 @@ impl AppState {
             settings: RwLock::new(settings),
             runtime: Mutex::new(RuntimeState::default()),
             cycle_lock: tokio::sync::Mutex::new(()),
+            traffic_sample_lock: tokio::sync::Mutex::new(()),
+            settings_readable,
             wake: tokio::sync::Notify::new(),
         })
     }
@@ -131,8 +144,10 @@ impl AppState {
         let mut guard = self.settings.write().unwrap();
         patch(&mut guard);
         sanitize_settings(&mut guard);
-        if let Ok(js) = serde_json::to_string(&*guard) {
-            self.store.set_kv("settings", &js);
+        if self.settings_readable {
+            if let Ok(js) = serde_json::to_string(&*guard) {
+                self.store.set_kv("settings", &js);
+            }
         }
         guard.clone()
     }
@@ -159,9 +174,24 @@ impl AppState {
         (notices, new_items)
     }
 
+    #[cfg(test)]
     pub async fn run_provider_cycle(&self) -> Vec<Notice> {
         let _guard = self.cycle_lock.lock().await;
         self.run_provider_cycle_inner(true).await
+    }
+
+    /// 从托盘 / 单实例唤起窗口时的刷新：不受采集间隔限制，但遵守失败退避，
+    /// 避免持续失败的平台（如未安装的 agy）每次唤起都被强制重试并阻塞窗口。
+    pub async fn refresh_provider_on_show(&self) -> Option<Vec<Notice>> {
+        let _guard = self.cycle_lock.lock().await;
+        let due = {
+            let rt = self.runtime.lock().unwrap();
+            rt.last_provider_cycle_at.map(|t| now_ts() - t >= 15).unwrap_or(true)
+        };
+        if !due {
+            return None;
+        }
+        Some(self.run_provider_cycle_inner(false).await)
     }
 
     /// 仅当额度采集到期（或有待确认的二次采样、或保存设置后请求立即采集）时才执行。
@@ -170,13 +200,15 @@ impl AppState {
         let _guard = self.cycle_lock.lock().await;
         let now = now_ts();
         let settings = self.settings();
-        let (last, recheck, forced) = {
-            let rt = self.runtime.lock().unwrap();
-            (rt.last_provider_cycle_at, rt.recheck_at, rt.force_provider_cycle)
-        };
-        let retry_due = {
-            let rt = self.runtime.lock().unwrap();
-            rt.backoff.values().any(|b| now >= b.retry_at)
+        // 读取与清零强制标记在同一把锁内完成，避免与 save_settings 并发时丢掉新的强制采集请求
+        let (last, recheck, forced, retry_due) = {
+            let mut rt = self.runtime.lock().unwrap();
+            let forced = rt.force_provider_cycle;
+            if forced {
+                rt.force_provider_cycle = false;
+            }
+            let retry_due = rt.backoff.values().any(|b| now >= b.retry_at);
+            (rt.last_provider_cycle_at, rt.recheck_at, forced, retry_due)
         };
         let due = forced
             || retry_due
@@ -188,7 +220,6 @@ impl AppState {
             return None;
         }
         // 强制标记只消费一次：本轮即是对保存设置的响应，且按“保存设置触发的采集不受退避限制”执行
-        self.runtime.lock().unwrap().force_provider_cycle = false;
         Some(self.run_provider_cycle_inner(forced).await)
     }
 
@@ -245,16 +276,11 @@ impl AppState {
                 // 避免用户临时关闭平台或切换来源后丢失历史曲线与速度估算（采样按 pool_id 隔离）。
                 self.store.delete_pool_state(&platform, None);
                 self.store.delete_kv_prefix(&format!("pending:{platform}:"));
+                self.store.delete_kv_prefix(&format!("missing:{platform}:"));
             }
             if success_state && !res.snapshots.is_empty() {
-                // 清理该平台下已不存在的池的缓存快照与 pending；采样按 pool_id 隔离，保留历史
                 let ids: Vec<String> = res.snapshots.iter().map(|s| s.pool_id.clone()).collect();
-                for old_id in self.store.pool_ids(&platform) {
-                    if !ids.contains(&old_id) {
-                        self.store.delete_kv_prefix(&format!("pending:{platform}:{old_id}:"));
-                    }
-                }
-                self.store.delete_pool_state(&platform, Some(&ids));
+                track_missing_pools(&self.store, &platform, &ids);
                 for snap in &mut res.snapshots {
                     let prev_snap = prev_snaps
                         .iter()
@@ -416,8 +442,12 @@ impl AppState {
         let now = now_ts();
         let settings = self.settings();
         let (last, forced) = {
-            let rt = self.runtime.lock().unwrap();
-            (rt.last_intel_cycle_at, rt.force_intel_cycle)
+            let mut rt = self.runtime.lock().unwrap();
+            let forced = rt.force_intel_cycle;
+            if forced {
+                rt.force_intel_cycle = false;
+            }
+            (rt.last_intel_cycle_at, forced)
         };
         let due = forced
             || last
@@ -427,7 +457,6 @@ impl AppState {
             return None;
         }
         // 强制标记只消费一次：本轮即是对保存设置的响应
-        self.runtime.lock().unwrap().force_intel_cycle = false;
         Some(self.run_intel_cycle_inner().await)
     }
 
@@ -512,6 +541,7 @@ fn ingest_intel(store: &Store, results: Vec<SourceResult>) -> (Vec<IntelItem>, V
         }
         let key = first_sync_key(&r.platform);
         let first_sync = store.get_kv(&key).is_none();
+        let had_items = !r.items.is_empty();
         for mut item in r.items {
             if first_sync {
                 item.is_read = true; // 历史消息全部标记已读，不弹通知
@@ -520,7 +550,9 @@ fn ingest_intel(store: &Store, results: Vec<SourceResult>) -> (Vec<IntelItem>, V
                 new_items.push(item);
             }
         }
-        if first_sync {
+        // 首次同步拿到空结果（上游空响应或字段变化被过滤）时不写完成标记，
+        // 否则之后恢复返回的历史条目会被全部当作新情报并触发大量通知
+        if first_sync && had_items {
             store.set_kv(&key, "1");
         }
     }
@@ -610,8 +642,11 @@ pub struct PoolView {
     pub intel_alert: Option<IntelItem>,
     /// 5 小时额度 ↔ 周额度的换算估算（仅真实采集、两个窗口都存在且样本足够时给出）
     pub ratio_estimate: Option<RatioEstimate>,
-    /// 机场套餐今天已用的流量（字节）；仅机场额度池有值
+    /// 机场套餐今天已用的流量（字节）；仅机场额度池有值，没有今天的每日明细时为 None
     pub today_used_bytes: Option<i64>,
+    /// `today_used_bytes` 所属的北京时间日期（YYYY-MM-DD）；仅机场额度池有值。
+    /// 前端缓存的 dashboard 跨过零点后据此丢弃仍属于昨天的数据。
+    pub today_used_date: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -647,6 +682,27 @@ fn stale_after_secs(settings: &Settings) -> i64 {
     ((settings.refresh_provider_minutes as i64) * 60 * 2).max(600)
 }
 
+/// 平台成功返回但某池暂时缺失（如双模型组偶发只返回一组）时保留旧快照并等后续轮次确认；
+/// 连续 3 轮缺失才删除该池的缓存快照与 pending（切换来源后旧池也会在几轮内被清理）。
+/// 只删除缺失的那个池，同平台其他正常池不动；采样按 pool_id 隔离，保留历史。
+fn track_missing_pools(store: &Store, platform: &str, current_ids: &[String]) {
+    for old_id in store.pool_ids(platform) {
+        let key = format!("missing:{platform}:{old_id}");
+        if current_ids.contains(&old_id) {
+            store.delete_kv(&key);
+            continue;
+        }
+        let missing = store.get_kv(&key).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) + 1;
+        if missing >= 3 {
+            store.delete_kv(&key);
+            store.delete_kv_prefix(&format!("pending:{platform}:{old_id}:"));
+            store.delete_pool_state_one(platform, &old_id);
+        } else {
+            store.set_kv(&key, &missing.to_string());
+        }
+    }
+}
+
 /// 机场额度只在 Clash Verge 刷新订阅时更新，刷新间隔通常以小时计，
 /// 因此用更宽的过期阈值（24 小时），避免卡片长期显示「数据已过期」。
 fn stale_after_secs_for(settings: &Settings, snap: &PoolSnapshot) -> i64 {
@@ -661,7 +717,7 @@ fn stale_after_secs_for(settings: &Settings, snap: &PoolSnapshot) -> i64 {
 /// 开始时间优先取 QuotaPilot 当前生效周期（只读），其次取每日明细同步记录的周期起始日期；
 /// 推算结果只用于展示与规划计算，不写回快照，避免影响采样分组与事件判定。
 fn clash_window_minutes(store: &Store, resets_at: i64) -> Option<i64> {
-    for start in [crate::quota_history::active_cycle_start(resets_at), crate::quota_history::stored_cycle_start_ts(store)]
+    for start in [crate::quota_history::active_cycle_start(resets_at), crate::quota_history::stored_cycle_start_ts_for(store, resets_at)]
         .into_iter()
         .flatten()
     {
@@ -748,7 +804,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
     let rt = state.runtime.lock().unwrap().clone();
     let mut pools_out: Vec<PoolView> = Vec::new();
     let recent_since = now - 24 * 3600;
-    let clash_today_used = crate::quota_history::today_used_bytes(&state.store);
+    let clash_today = crate::quota_history::today_used(&state.store, now);
 
     for snap in state.store.load_pool_snapshots() {
         // 平台被禁用时不展示
@@ -801,6 +857,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             let samples = state.store.samples(&snap.platform, &snap.pool_id, &w.kind, pace_since);
             let pts: Vec<SamplePoint> = samples
                 .iter()
+                .filter(|s| planner::sample_in_current_cycle(s.resets_at, w.resets_at, eff_minutes))
                 .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
                 .collect();
             let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, now);
@@ -832,7 +889,11 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             None
         };
 
-        let today_used_bytes = if snap.platform == PLATFORM_CLASH { clash_today_used } else { None };
+        let (today_used_bytes, today_used_date) = if snap.platform == PLATFORM_CLASH {
+            (clash_today.used_bytes, Some(clash_today.date.clone()))
+        } else {
+            (None, None)
+        };
         pools_out.push(PoolView {
             source_label: source_label(&snap.source).to_string(),
             snapshot: snap,
@@ -842,6 +903,7 @@ pub fn build_dashboard(state: &AppState) -> Dashboard {
             intel_alert,
             ratio_estimate,
             today_used_bytes,
+            today_used_date,
         });
     }
     // 固定展示顺序：Codex 在前，Antigravity 在后
@@ -1094,15 +1156,22 @@ pub fn build_planner_view(state: &AppState, platform: &str, pool_id: &str, windo
     let pts: Vec<SamplePoint> = samples_all
         .iter()
         .filter(|s| s.captured_at >= pace_since)
+        .filter(|s| planner::sample_in_current_cycle(s.resets_at, w.resets_at, eff_minutes))
         .map(|s| SamplePoint { captured_at: s.captured_at, used_percent: s.used_percent })
         .collect();
     let pace = planner::compute_pace(&pts, w.remaining_percent, w.resets_at, now);
 
     let (curve, samples) = match (eff_minutes, w.resets_at) {
         (Some(mins), Some(resets)) => {
-            // 当前窗口内的采样；Codex 短窗口的 resetsAt 每次采集会顺延，采样时间可能比窗口起点早几秒
+            // 当前窗口内的采样；Codex 短窗口的 resetsAt 每次采集会顺延，采样时间可能比窗口起点早几秒。
+            // 再按采样记录的重置时间排除上一周期采样（重置前 2 分钟内的采样不能混进本周期）。
             let start = resets - mins * 60;
-            let window_samples: Vec<PlannerSample> = samples_all.iter().filter(|s| s.captured_at >= start - 120).map(planner_sample).collect();
+            let window_samples: Vec<PlannerSample> = samples_all
+                .iter()
+                .filter(|s| s.captured_at >= start - 120)
+                .filter(|s| planner::sample_in_current_cycle(s.resets_at, Some(resets), Some(mins)))
+                .map(planner_sample)
+                .collect();
             (plan_curve(&plan, resets, mins, anchor.as_ref()), window_samples)
         }
         // 没有窗口时长（机场套餐按到期时间展示，不参与规划）：只返回当前周期的实际采样，
@@ -1199,16 +1268,24 @@ pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, windo
         .iter()
         .map(|r| planner::CycleSample { captured_at: r.captured_at, resets_at: r.resets_at, window_minutes: r.window_minutes })
         .collect();
-    // 每条采样所属周期在前端由曲线段的起止时间反推，这里只需要周期列表
-    let (_index, cycles) = planner::group_by_cycle(&cycle_samples);
+    // 每条采样所属周期由 group_by_cycle 给出，前端用曲线段的起止时间反推周期
+    let (index, cycles) = planner::group_by_cycle(&cycle_samples);
+    let skip = cycles.len().saturating_sub(HISTORY_MAX_CYCLES);
     // 历史周期沿用当前策略绘制计划曲线（没有保存各周期当时的策略）
     let curves: Vec<Vec<CurvePoint>> = cycles
         .iter()
-        .skip(cycles.len().saturating_sub(HISTORY_MAX_CYCLES))
+        .skip(skip)
         .map(|c| match (c.resets_at, c.window_minutes.or(eff_minutes)) {
             (Some(r), Some(m)) if m > 0 => plan_curve(&plan, r, m, None),
             _ => vec![],
         })
+        .collect();
+    // 采样同步截断到保留的周期，避免曲线段被截断后旧采样无法归属
+    let samples: Vec<PlannerSample> = rows
+        .iter()
+        .zip(index.iter())
+        .filter(|(_, i)| **i >= skip)
+        .map(|(r, _)| planner_sample(r))
         .collect();
     Ok(HistoryView {
         now,
@@ -1220,7 +1297,7 @@ pub fn build_history_view(state: &AppState, platform: &str, pool_id: &str, windo
         window_kind: w.kind.clone(),
         window_minutes: eff_minutes,
         since,
-        samples: rows.iter().map(planner_sample).collect(),
+        samples,
         curves,
     })
 }
@@ -1345,9 +1422,11 @@ mod tests {
         let start_ts = resets - 10 * 86400;
         let d = time::OffsetDateTime::from_unix_timestamp(start_ts + 8 * 3600).unwrap();
         let start_date = format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day());
+        let e = time::OffsetDateTime::from_unix_timestamp(resets + 8 * 3600).unwrap();
+        let end_date = format!("{:04}-{:02}-{:02}", e.year(), u8::from(e.month()), e.day());
         state.store.set_kv(
             "quota_history_cycle",
-            &format!(r#"{{"plan_name":"测试","total_bytes":100,"start_date":"{start_date}","end_date":""}}"#),
+            &format!(r#"{{"plan_name":"测试","total_bytes":100,"start_date":"{start_date}","end_date":"{end_date}"}}"#),
         );
         state.store.save_pool_snapshot(&PoolSnapshot {
             platform: "clash".into(),
@@ -1424,6 +1503,25 @@ mod tests {
             total_bytes: None,
             used_bytes: None,
         }
+    }
+
+    #[test]
+    fn missing_pool_is_removed_after_three_rounds_without_touching_others() {
+        let store = Store::open_memory().unwrap();
+        let now = now_ts();
+        let resets = now + 86400;
+        store.save_pool_snapshot(&test_snapshot("agy", "agy:cli:gemini", "agy-cli", now, 50.0, resets, 10080));
+        store.save_pool_snapshot(&test_snapshot("agy", "agy:cli:3p", "agy-cli", now, 60.0, resets, 10080));
+        let keep = vec!["agy:cli:3p".to_string()];
+        track_missing_pools(&store, "agy", &keep);
+        track_missing_pools(&store, "agy", &keep);
+        assert_eq!(store.pool_ids("agy").len(), 2, "未满 3 轮保留旧池");
+        track_missing_pools(&store, "agy", &keep);
+        assert_eq!(
+            store.pool_ids("agy"),
+            vec!["agy:cli:3p".to_string()],
+            "只删除缺失池，同平台正常池不受影响"
+        );
     }
 
     #[test]

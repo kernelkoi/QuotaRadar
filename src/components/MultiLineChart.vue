@@ -369,6 +369,9 @@ function tickLabel(v: number): string {
       <text v-else :x="W / 2" :y="H / 2" text-anchor="middle" font-size="12" fill="var(--text3)">
         所选额度池缺少重置时间，无法绘制计划曲线
       </text>
+      <text v-if="hasDomain && daysMode && historyError" :x="W - PAD.r" :y="PAD.t + 12" text-anchor="end" font-size="10" fill="var(--err)">
+        历史数据加载失败，图表可能不完整
+      </text>
     </svg>
 
     <!-- 悬停提示：该时刻各池的实际 / 计划剩余等 -->

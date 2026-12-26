@@ -110,31 +110,88 @@ pub fn remove_stale_shm(db_path: &Path) -> bool {
     }
 }
 
+/// 给路径追加后缀（如 `-wal`、`.migrating`）。
+fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(suffix);
+    std::path::PathBuf::from(p)
+}
+
 /// 选择数据库最终存放路径：优先 `local_dir`（LocalAppData，不属于漫游/同步目录），
-/// 首次运行时从旧的 `legacy_dir`（Roaming）迁移既有库及其 -wal/-shm。返回要使用的 db 路径。
+/// 首次运行时从旧的 `legacy_dir`（Roaming）迁移既有库及其 -wal。
+/// 迁移失败时清理半成品并继续使用旧位置，避免残缺的新库被当成迁移完成。
 pub fn prepare_db_path(local_dir: &Path, legacy_dir: &Path) -> std::path::PathBuf {
     let _ = std::fs::create_dir_all(local_dir);
     let db = local_dir.join("quotaradar.db");
     let legacy = legacy_dir.join("quotaradar.db");
     if !db.exists() && legacy.exists() && local_dir != legacy_dir {
-        let mut ok = std::fs::copy(&legacy, &db).is_ok();
-        for suffix in ["-wal", "-shm"] {
-            let mut src = legacy.as_os_str().to_os_string();
-            src.push(suffix);
-            let src = std::path::PathBuf::from(src);
-            if src.exists() {
-                let mut dst = db.as_os_str().to_os_string();
-                dst.push(suffix);
-                ok &= std::fs::copy(&src, std::path::PathBuf::from(dst)).is_ok();
+        match migrate_legacy_db(&legacy, &db) {
+            Ok(()) => crate::log::info!("数据库已从 {} 迁移到 {}", legacy.display(), db.display()),
+            Err(e) => {
+                crate::log::warning!("数据库迁移失败（{e}），本次继续使用旧位置 {}", legacy.display());
+                return legacy;
             }
-        }
-        if ok {
-            crate::log::info!("数据库已从 {} 迁移到 {}", legacy.display(), db.display());
-        } else {
-            crate::log::warning!("数据库迁移未完全成功，将在新位置重新开始（旧库保留在 {}）", legacy.display());
         }
     }
     db
+}
+
+/// 把旧库与 -wal 复制到同目录临时文件，全部成功后再改名到最终位置。
+/// 不复制 -shm：它只是 -wal 的页索引缓存，SQLite 打开时会按 -wal 重建；源库还在写时复制出来的
+/// 索引可能与 -wal 不一致。任一步失败都会清理临时文件，不留下半成品。
+fn migrate_legacy_db(legacy: &Path, db: &Path) -> std::io::Result<()> {
+    let tmp_db = with_suffix(db, ".migrating");
+    let tmp_wal = with_suffix(db, ".migrating-wal");
+    let legacy_wal = with_suffix(legacy, "-wal");
+    let wal = with_suffix(db, "-wal");
+    let cleanup = || {
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(&tmp_wal);
+    };
+    let res = (|| -> std::io::Result<()> {
+        let _ = std::fs::remove_file(&tmp_db);
+        let _ = std::fs::remove_file(&tmp_wal);
+        std::fs::copy(legacy, &tmp_db)?;
+        let has_wal = legacy_wal.exists();
+        if has_wal {
+            std::fs::copy(&legacy_wal, &tmp_wal)?;
+        }
+        // 目标位置若有孤立的旧 -wal，会与新迁移的主库不配套，先清掉
+        if wal.exists() {
+            std::fs::remove_file(&wal)?;
+        }
+        // 先就位 -wal，再改名主库：若在两次改名之间中断，目标目录只有孤立的 -wal 而没有主库，
+        // 下次启动会重新执行完整迁移（清掉孤立 -wal 后重来），不会出现「有主库缺 -wal」的丢数据窗口。
+        if has_wal {
+            std::fs::rename(&tmp_wal, &wal)?;
+        }
+        if let Err(e) = std::fs::rename(&tmp_db, db) {
+            if has_wal {
+                let _ = std::fs::remove_file(&wal);
+            }
+            return Err(e);
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        cleanup();
+    }
+    res
+}
+
+/// 打开失败是否可能是 -shm 残留 / 损坏导致：只有数据库损坏、不是数据库文件或 IO 错误时
+/// 才删除 -shm 重试；BUSY（锁冲突）、无法打开、迁移 SQL 出错等不能删（可能有其他连接仍映射着 -shm）。
+fn is_shm_repair_candidate(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt
+                    | rusqlite::ErrorCode::NotADatabase
+                    | rusqlite::ErrorCode::SystemIoFailure
+            )
+    )
 }
 
 impl Store {
@@ -151,8 +208,8 @@ impl Store {
         match open_once() {
             Ok(s) => Ok(s),
             Err(e) => {
-                // 打开失败时，才把可能残留、与 -wal 不一致的 -shm 删掉重试一次（见 remove_stale_shm 注释）。
-                if remove_stale_shm(path) {
+                // 仅在疑似 -shm 残留 / 损坏时，才删掉可能不一致的 -shm 重试一次（见 remove_stale_shm 注释）。
+                if is_shm_repair_candidate(&e) && remove_stale_shm(path) {
                     crate::log::warning!("打开数据库失败（{e}），已删除残留 -shm 后重试");
                     open_once()
                 } else {
@@ -165,8 +222,15 @@ impl Store {
     /// 退出前把 WAL 内容合并回主文件并截断，避免遗留过大的 -wal，降低下次异常启动时的恢复风险。
     pub fn checkpoint(&self) {
         let c = self.conn.lock().unwrap();
-        if let Err(e) = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-            crate::log::warning!("退出前 WAL checkpoint 失败：{e}");
+        // PRAGMA wal_checkpoint 返回 (busy, log, checkpointed)：busy=1 表示被其他连接阻塞、未完全合并
+        match c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+        }) {
+            Ok((busy, log, done)) if busy != 0 => {
+                crate::log::warning!("退出前 WAL checkpoint 被占用：log={log}, checkpointed={done}");
+            }
+            Ok(_) => {}
+            Err(e) => crate::log::warning!("退出前 WAL checkpoint 失败：{e}"),
         }
     }
 
@@ -297,12 +361,21 @@ impl Store {
         Ok(())
     }
 
-    pub fn get_kv(&self, key: &str) -> Option<String> {
+    /// 读取 kv；数据库错误时返回 Err（调用方据此区分「没有这个键」与「读库失败」）。
+    pub fn get_kv_checked(&self, key: &str) -> rusqlite::Result<Option<String>> {
         let c = self.conn.lock().unwrap();
         c.query_row("SELECT value FROM kv WHERE key=?1", params![key], |r| r.get(0))
             .optional()
-            .ok()
-            .flatten()
+    }
+
+    pub fn get_kv(&self, key: &str) -> Option<String> {
+        match self.get_kv_checked(key) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::log::warning!("SQLite get_kv({key}) 失败：{e}");
+                None
+            }
+        }
     }
 
     pub fn set_kv(&self, key: &str, value: &str) {
@@ -370,16 +443,36 @@ impl Store {
     pub fn load_pool_snapshots(&self) -> Vec<PoolSnapshot> {
         let c = self.conn.lock().unwrap();
         let mut out = Vec::new();
-        if let Ok(mut stmt) = c.prepare("SELECT data FROM pool_state ORDER BY platform, pool_id") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for r in rows.flatten() {
-                    if let Ok(s) = serde_json::from_str::<PoolSnapshot>(&r) {
-                        out.push(s);
+        match c.prepare("SELECT data FROM pool_state ORDER BY platform, pool_id") {
+            Ok(mut stmt) => match stmt.query_map([], |r| r.get::<_, String>(0)) {
+                Ok(rows) => {
+                    for r in rows {
+                        match r {
+                            Ok(raw) => match serde_json::from_str::<PoolSnapshot>(&raw) {
+                                Ok(s) => out.push(s),
+                                Err(e) => crate::log::warning!("解析额度快照失败（已跳过）：{e}"),
+                            },
+                            Err(e) => crate::log::warning!("读取额度快照失败：{e}"),
+                        }
                     }
                 }
-            }
+                Err(e) => crate::log::warning!("查询额度快照失败：{e}"),
+            },
+            Err(e) => crate::log::warning!("准备额度快照查询失败：{e}"),
         }
         out
+    }
+
+    /// 删除某平台的单个池缓存快照。
+    pub fn delete_pool_state_one(&self, platform: &str, pool_id: &str) {
+        let c = self.conn.lock().unwrap();
+        log_db_err(
+            "delete_pool_state_one",
+            c.execute(
+                "DELETE FROM pool_state WHERE platform=?1 AND pool_id=?2",
+                params![platform, pool_id],
+            ),
+        );
     }
 
     /// 删除某平台的缓存快照。keep=None 删除全部；keep=Some(ids) 仅保留列表内的池。
@@ -515,9 +608,16 @@ impl Store {
         .unwrap_or((0, 0))
     }
 
-    /// 某时间点之后按域名汇总，按总字节倒序（小时桶：从包含 since 的那个小时起算）。
+    /// 向上取整到整点：小时桶无法按分钟裁剪，从 ceil(since) 起算可避免把窗口开始前
+    /// 最多 59 分钟的流量算进来（整点窗口如本地零点不受影响）。
+    fn hour_ceil(ts: i64) -> i64 {
+        let rem = ts.rem_euclid(3600);
+        if rem == 0 { ts } else { ts + (3600 - rem) }
+    }
+
+    /// 某时间点之后按域名汇总，按总字节倒序（小时桶：从 ceil(since) 所在的整点起算）。
     pub fn traffic_host_sums(&self, since: i64, limit: i64) -> Vec<(String, i64, i64)> {
-        let from = since - since.rem_euclid(3600);
+        let from = Self::hour_ceil(since);
         let c = self.conn.lock().unwrap();
         let mut out = Vec::new();
         if let Ok(mut stmt) = c.prepare(
@@ -534,7 +634,7 @@ impl Store {
 
     /// 某时间点之后所有已归属域名的 (上行, 下行) 合计，用于计算归属覆盖率。
     pub fn traffic_host_totals(&self, since: i64) -> (i64, i64) {
-        let from = since - since.rem_euclid(3600);
+        let from = Self::hour_ceil(since);
         let c = self.conn.lock().unwrap();
         c.query_row(
             "SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_host_hour WHERE hour>=?1",
@@ -556,15 +656,17 @@ impl Store {
         };
         let mut n = 0usize;
         for (date, up, down) in rows {
-            let r = tx.execute(
+            // 任意一行失败即整体回滚（tx 随函数返回被 drop），避免留下半份明细
+            if let Err(e) = tx.execute(
                 "INSERT INTO quota_daily(stat_date,up,down,source,updated_at) VALUES(?1,?2,?3,?4,?5)
                  ON CONFLICT(stat_date) DO UPDATE SET
                    up=excluded.up, down=excluded.down, source=excluded.source, updated_at=excluded.updated_at",
                 params![date, up, down, source, now],
-            );
-            if r.is_ok() {
-                n += 1;
+            ) {
+                crate::log::warning!("SQLite upsert_quota_daily 写入失败（已回滚）：{e}");
+                return 0;
             }
+            n += 1;
         }
         if let Err(e) = tx.commit() {
             crate::log::warning!("SQLite upsert_quota_daily 提交失败：{e}");
@@ -593,6 +695,21 @@ impl Store {
             "prune_traffic_host",
             c.execute("DELETE FROM traffic_host_hour WHERE hour<?1", params![before_hour]),
         );
+    }
+
+    /// 两张可丢弃的流量表（含其索引）是否完好：用于判断完整性检查失败是否可自动重建自愈。
+    pub fn traffic_tables_healthy(&self) -> bool {
+        let c = self.conn.lock().unwrap();
+        ["traffic_minute", "traffic_host_hour"].iter().all(|table| {
+            let sql = format!("PRAGMA integrity_check({table})");
+            match c.prepare(&sql).and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            }) {
+                Ok(rows) => rows.len() == 1 && rows[0] == "ok",
+                Err(_) => false,
+            }
+        })
     }
 
     /// 完整性检查：校验页级结构（无效页号、游离页等），不比对索引与表内容。
@@ -1104,6 +1221,19 @@ mod tests {
     }
 
     #[test]
+    fn host_stats_round_window_start_up_to_hour_and_traffic_tables_report_healthy() {
+        let s = Store::open_memory().unwrap();
+        let base = 3_600 * 100;
+        s.add_traffic_batch(base + 60, 10, 100, &[("a.com".into(), 1, 50)]);
+        // 窗口从 01:02 开始：所在小时桶含窗口前数据，向上取整到 02:00 避免算进来
+        assert_eq!(s.traffic_host_totals(base + 120), (0, 0));
+        assert!(s.traffic_host_sums(base + 120, 10).is_empty());
+        // 整点起点（如本地零点）照常包含该小时桶
+        assert_eq!(s.traffic_host_totals(base), (1, 50));
+        assert!(s.traffic_tables_healthy());
+    }
+
+    #[test]
     fn migrates_old_traffic_tables() {
         let path = std::env::temp_dir().join(format!("quotaradar-migrate-{}.db", std::process::id()));
         let cleanup = || {
@@ -1172,5 +1302,67 @@ mod tests {
         assert_eq!(again, chosen);
         assert!(again.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_db_path_copies_wal_but_not_shm_and_is_atomic() {
+        let base = std::env::temp_dir().join(format!("qr-migrate-wal-{}", std::process::id()));
+        let legacy = base.join("legacy");
+        let local = base.join("local");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        let legacy_db = legacy.join("quotaradar.db");
+        std::fs::write(&legacy_db, b"main-db").unwrap();
+        std::fs::write(legacy.join("quotaradar.db-wal"), b"wal-data").unwrap();
+        std::fs::write(legacy.join("quotaradar.db-shm"), b"shm-data").unwrap();
+
+        let chosen = prepare_db_path(&local, &legacy);
+        assert_eq!(chosen, local.join("quotaradar.db"));
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"main-db");
+        assert_eq!(std::fs::read(local.join("quotaradar.db-wal")).unwrap(), b"wal-data");
+        // -shm 只是 WAL 索引缓存，不迁移
+        assert!(!local.join("quotaradar.db-shm").exists());
+        // 不留下临时文件
+        assert!(!local.join("quotaradar.db.migrating").exists());
+        assert!(!local.join("quotaradar.db.migrating-wal").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_db_path_falls_back_to_legacy_when_migration_fails() {
+        let base = std::env::temp_dir().join(format!("qr-migrate-fail-{}", std::process::id()));
+        let legacy = base.join("legacy");
+        let local = base.join("local");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        // 旧库路径被目录占用：复制必然失败，应清理半成品并回退到旧位置
+        std::fs::create_dir_all(legacy.join("quotaradar.db")).unwrap();
+
+        let chosen = prepare_db_path(&local, &legacy);
+        assert_eq!(chosen, legacy.join("quotaradar.db"));
+        assert!(!local.join("quotaradar.db").exists());
+        assert!(!local.join("quotaradar.db.migrating").exists());
+        assert!(!local.join("quotaradar.db.migrating-wal").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_corruption_like_errors_trigger_shm_repair() {
+        use rusqlite::ffi::Error as FfiError;
+        use std::num::NonZeroI32;
+        let mk = |code: rusqlite::ErrorCode, ext: i32| {
+            rusqlite::Error::SqliteFailure(
+                FfiError { code, extended_code: NonZeroI32::new(ext).unwrap() },
+                None,
+            )
+        };
+        assert!(is_shm_repair_candidate(&mk(rusqlite::ErrorCode::DatabaseCorrupt, 11)));
+        assert!(is_shm_repair_candidate(&mk(rusqlite::ErrorCode::NotADatabase, 26)));
+        assert!(is_shm_repair_candidate(&mk(rusqlite::ErrorCode::SystemIoFailure, 10)));
+        assert!(!is_shm_repair_candidate(&mk(rusqlite::ErrorCode::DatabaseBusy, 5)));
+        assert!(!is_shm_repair_candidate(&mk(rusqlite::ErrorCode::Unknown, 1)));
+        assert!(!is_shm_repair_candidate(&rusqlite::Error::InvalidQuery));
     }
 }

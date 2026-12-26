@@ -60,27 +60,41 @@ pub fn apply(name: &str, enabled: bool) -> Result<(), String> {
 /// - 设置为开：登记项缺失，或指向的程序路径 / 启动参数与当前不一致（程序移动、重装、升级）时重新登记。
 ///
 /// 登记项完好时不碰它：用户在任务管理器里禁用了本程序的自启，不会被每次启动悄悄改回。
+/// 路径变化需要重写登记命令时也只改 Run 值，不调用 enable()——enable() 会把
+/// `Explorer\StartupApproved\Run` 重写成启用状态，覆盖任务管理器里的禁用。
 pub fn sync(name: &str, enabled: bool) -> Result<(), String> {
     let m = manager(name)?;
     // 已经一致的情况：非 Windows 平台只能看「是否已启用」
     #[cfg(not(target_os = "windows"))]
-    if m.is_enabled().map_err(|e| format!("读取开机自启状态失败：{e}"))? == enabled {
-        return Ok(());
+    {
+        if m.is_enabled().map_err(|e| format!("读取开机自启状态失败：{e}"))? == enabled {
+            return Ok(());
+        }
+        return run(&m, enabled);
     }
     #[cfg(target_os = "windows")]
     {
         let registered = registered_command(name)?;
         let exe = std::env::current_exe().map_err(|e| format!("无法确定程序所在路径：{e}"))?;
-        let consistent = match (&registered, enabled) {
-            (None, false) => true,
-            (Some(cmd), true) => command_matches(cmd, &exe.display().to_string()),
-            _ => false,
-        };
-        if consistent {
-            return Ok(());
+        let exe_path = exe.display().to_string();
+        match (&registered, enabled) {
+            (None, false) => Ok(()),
+            (Some(cmd), true) if command_matches(cmd, &exe_path) => Ok(()),
+            // 程序移动 / 重装 / 升级：只更新 Run 命令，保留 StartupApproved 里的启用/禁用状态
+            (Some(_), true) => update_run_command(name, &exe_path),
+            _ => run(&m, enabled),
         }
     }
-    run(&m, enabled)
+}
+
+/// 仅更新当前用户 Run 项里的启动命令，不触碰 StartupApproved。
+#[cfg(target_os = "windows")]
+fn update_run_command(name: &str, exe: &str) -> Result<(), String> {
+    let cmd = format!("\"{exe}\" {LAUNCH_ARG}");
+    windows_registry::CURRENT_USER
+        .create(RUN_KEY)
+        .and_then(|key| key.set_string(name, &cmd))
+        .map_err(|e| format!("更新开机自启登记失败：{e}"))
 }
 
 /// 当前用户 Run 项里登记的启动命令；没有登记时为 None。

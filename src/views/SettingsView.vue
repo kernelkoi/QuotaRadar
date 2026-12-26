@@ -42,6 +42,8 @@ let toastTimer: number | undefined;
 // baseline 是最近一次与后端同步（或保存成功）后的规范化快照，用于避免程序性补默认策略触发保存，
 // 以及外部设置更新覆盖用户正在编辑的内容。
 let baseline = '';
+// 原始表单快照：清空数字框等「规范化后与后端一致、但界面仍显示空值」的改动也要视为脏，触发保存流程回写规范化值
+let rawBaseline = '';
 let saveTimer: number | undefined;
 let saving = false;
 const AUTOSAVE_DELAY_MS = 350;
@@ -49,8 +51,11 @@ const AUTOSAVE_DELAY_MS = 350;
 function snapshot(): string {
   return JSON.stringify(sanitizeForSave());
 }
+function rawSnapshot(): string {
+  return JSON.stringify(local);
+}
 function isDirty(): boolean {
-  return snapshot() !== baseline;
+  return snapshot() !== baseline || rawSnapshot() !== rawBaseline;
 }
 
 function showToast(msg: string) {
@@ -99,11 +104,17 @@ function ensurePlans(ids: string[]) {
   }
 }
 
-/** 用后端返回的设置重置表单（首次加载、外部更新、保存失败后对齐） */
-function syncFrom(s: Settings) {
+/** 把规范化后的值写回表单（不请求后端） */
+function applyLocal(s: Settings) {
   Object.assign(local, clone(s));
   ensurePlans(editingIds());
   baseline = snapshot();
+  rawBaseline = rawSnapshot();
+}
+
+/** 用后端返回的设置重置表单（首次加载、外部更新、保存失败后对齐） */
+function syncFrom(s: Settings) {
+  applyLocal(s);
 }
 
 // 首次与外部更新时同步；有尚未落库的本地修改时不覆盖
@@ -123,7 +134,10 @@ watch(
     if (!ids.some((id) => !local.plans[id])) return;
     const wasDirty = isDirty();
     ensurePlans(ids);
-    if (!wasDirty) baseline = snapshot();
+    if (!wasDirty) {
+      baseline = snapshot();
+      rawBaseline = rawSnapshot();
+    }
   },
   { immediate: true }
 );
@@ -193,11 +207,20 @@ watch(
 async function save() {
   if (saving) return; // 保存期间的新改动由本次完成后的检查补存
   const snap = snapshot();
-  if (snap === baseline) return;
+  const raw = rawSnapshot();
+  if (snap === baseline) {
+    // 规范化后与后端一致（例如清空数字框被回退为默认值）：不请求后端，只把规范化结果写回表单
+    if (raw !== rawBaseline) applyLocal(sanitizeForSave());
+    return;
+  }
   saving = true;
   try {
-    await api.saveSettings(sanitizeForSave());
+    const cleaned = sanitizeForSave();
+    await api.saveSettings(cleaned);
     baseline = snap;
+    rawBaseline = raw;
+    // 表单里有被规范化的原始值（超范围数字、空值回退等）且期间没有新改动时，回写为实际保存的值
+    if (rawSnapshot() === raw && JSON.stringify(cleaned) !== raw) applyLocal(cleaned);
   } catch (e) {
     showToast('保存失败：' + String(e));
     // 与后端实际状态对齐（例如开机自启登记失败时开关回退）
@@ -239,7 +262,10 @@ function togglePoolBoost(id: string) {
 }
 
 function providerLabel(p: string) {
-  return p === 'codex' ? 'Codex' : 'Antigravity';
+  if (p === 'codex') return 'Codex';
+  if (p === 'agy') return 'Antigravity';
+  if (p === 'clash') return '机场额度';
+  return p;
 }
 function providerStateText(s: string) {
   return s === 'ok' ? '正常' : s === 'error' ? '采集失败' : s === 'disabled' ? '已关闭' : s === 'unconfigured' ? '未配置' : s === 'idle' ? '等待采集' : s;

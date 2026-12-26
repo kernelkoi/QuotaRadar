@@ -149,10 +149,15 @@ pub struct PlanAnchor {
 /// 锚点是否仍适用于当前窗口。周期重置时间变化、锚点过期或时间倒挂时退回普通周期曲线。
 pub fn anchor_is_active(anchor: &PlanAnchor, resets_at: i64, now: i64) -> bool {
     const TOLERANCE: i64 = 120;
+    // 固定窗口的重置时间不变；滚动窗口（如 Codex 5 小时额度）的重置时间随墙钟顺延，
+    // 位移不超过经过时间时仍属同一周期（否则默认 5 分钟采集间隔下锚点两分钟内就会失效）。
+    let same_cycle = (anchor.cycle_resets_at - resets_at).abs() <= TOLERANCE
+        || (resets_at > anchor.cycle_resets_at
+            && resets_at - anchor.cycle_resets_at <= (now - anchor.at).max(0) + TOLERANCE);
     anchor.deadline > now
         && anchor.at <= now + TOLERANCE
         && anchor.deadline > anchor.at
-        && (anchor.cycle_resets_at - resets_at).abs() <= TOLERANCE
+        && same_cycle
         && (0.0..=100.0).contains(&anchor.remaining)
 }
 
@@ -312,7 +317,10 @@ pub fn daily_budgets(cfg: &PlanConfig, window_minutes: i64) -> Vec<DayBudget> {
             let p1 = (i + 1) as f64 / n as f64;
             DayBudget {
                 day_index: i + 1,
-                weight_percent: (used_fraction(cfg, p1) - used_fraction(cfg, p0)) * 100.0,
+                // 与计划曲线同一口径：启用临时加速时同样做幂次压缩
+                weight_percent: (plan_remaining_with_baseline(cfg, 100.0, p0)
+                    - plan_remaining_with_baseline(cfg, 100.0, p1))
+                    .max(0.0),
                 start_offset_days: p0 * td,
                 end_offset_days: p1 * td,
             }
@@ -320,7 +328,8 @@ pub fn daily_budgets(cfg: &PlanConfig, window_minutes: i64) -> Vec<DayBudget> {
         .collect()
 }
 
-/// 重锚后的每日预算：只列出重锚时刻到计划截止之间的自然日，首尾两天按实际剩余时段折算。
+/// 重锚后的每日预算：把重锚时刻到计划截止之间的时段按 24 小时切块（与周期起点的 24 小时分块口径一致），
+/// 首尾两段按实际剩余时段折算。
 pub fn daily_budgets_with_anchor(
     cfg: &PlanConfig,
     window_minutes: i64,
@@ -481,6 +490,24 @@ pub fn window_sample_since(fallback_since: i64, resets_at: Option<i64>, window_m
     }
 }
 
+/// 采样是否属于当前窗口周期：窗口重置时间与时长已知时，要求采样记录的重置时间落在本周期内。
+/// 只按「周期起点 - 120 秒」过滤时，重置前 2 分钟内采到的上一周期采样也会被算进来，
+/// 重置跳变会把近期速度的斜率带偏；上一周期采样的重置时间约等于本周期起点，因此必须严格晚于起点。
+/// 缺少重置时间信息时不做拦截。
+pub fn sample_in_current_cycle(
+    sample_resets_at: Option<i64>,
+    resets_at: Option<i64>,
+    window_minutes: Option<i64>,
+) -> bool {
+    match (sample_resets_at, resets_at, window_minutes) {
+        (Some(sr), Some(r), Some(m)) if m > 0 => {
+            let start = r - m * 60;
+            sr > start && sr <= r + 120
+        }
+        _ => true,
+    }
+}
+
 /// 5 小时窗口与周窗口的配对采样（同一额度池、同一采集时刻）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RatioPair {
@@ -627,8 +654,11 @@ pub fn group_by_cycle(samples: &[CycleSample]) -> (Vec<usize>, Vec<Cycle>) {
                         false
                     } else {
                         let elapsed = last_at.map(|t| s.captured_at - t).unwrap_or(0);
-                        // 位移与经过时间一致 → 滚动窗口自然顺延，仍是同一周期
-                        let sliding = shift > 0 && (shift - elapsed).abs() <= CYCLE_SHIFT_TOLERANCE;
+                        // 位移与经过时间一致，且上一周期的重置时间尚未过去 → 滚动窗口自然顺延，仍是同一周期。
+                        // 上一重置时间已过期时属于下一周期（空闲一个周期后重新使用），不能合并进旧周期。
+                        let sliding = shift > 0
+                            && prev_resets > s.captured_at
+                            && (shift - elapsed).abs() <= CYCLE_SHIFT_TOLERANCE;
                         if sliding {
                             cur.resets_at = Some(resets);
                         }
@@ -952,6 +982,40 @@ mod tests {
     }
 
     #[test]
+    fn group_by_cycle_expired_sliding_window_starts_new_cycle() {
+        // 滚动 5 小时窗口空闲一个周期后重新使用：上一重置时间已过期，
+        // 新重置时间位移恰好约等于经过时间，应归入新周期而不是合并进旧周期
+        let r = 1_800_000_000i64;
+        let w = 300 * 60;
+        let s = vec![
+            cyc(r, Some(r + w), 300),
+            cyc(r + w + 1800, Some(r + w + 1800 + w), 300),
+        ];
+        let (index, cycles) = group_by_cycle(&s);
+        assert_eq!(index, vec![0, 1]);
+        assert_eq!(cycles.len(), 2);
+        assert_eq!(cycles[0].resets_at, Some(r + w));
+        assert_eq!(cycles[1].resets_at, Some(r + w + 1800 + w));
+    }
+
+    #[test]
+    fn current_cycle_filter_excludes_previous_cycle_samples() {
+        // 固定周窗口：上一周期采样的重置时间等于本周期起点，不算本周期
+        let window = 10080;
+        let resets = 2_000_000_000i64;
+        assert!(sample_in_current_cycle(Some(resets), Some(resets), Some(window)));
+        assert!(!sample_in_current_cycle(Some(resets - window * 60), Some(resets), Some(window)));
+        // 滚动 5 小时窗口：上一周期采样重置时间约等于本周期起点，应排除；本周期采样保留
+        let m = 300;
+        let start = resets - m * 60;
+        assert!(!sample_in_current_cycle(Some(start), Some(resets), Some(m)));
+        assert!(sample_in_current_cycle(Some(resets - 3600), Some(resets), Some(m)));
+        // 缺少重置时间信息时不拦截
+        assert!(sample_in_current_cycle(None, Some(resets), Some(window)));
+        assert!(sample_in_current_cycle(Some(1), None, Some(window)));
+    }
+
+    #[test]
     fn group_by_cycle_keeps_missing_reset_time_separate() {
         let w = 7 * 86400;
         let r1 = 1_800_000_000i64;
@@ -1120,5 +1184,38 @@ mod tests {
         assert!(!anchor_is_active(&anchor, resets_at + 3600, now));
         let e = eval_plan_with_anchor(&cfg, 10080, resets_at + 3600, 80.0, now, Some(&anchor)).unwrap();
         assert!(!e.anchored);
+    }
+
+    #[test]
+    fn anchor_stays_active_when_sliding_window_resets_at_shifts() {
+        let resets_at = 2_000_000_000;
+        let now = 1_900_000_000;
+        let anchor = PlanAnchor {
+            at: now,
+            remaining: 80.0,
+            deadline: resets_at,
+            cycle_resets_at: resets_at,
+            reason: "early_reset".into(),
+        };
+        // 5 分钟后的下一次采集：滚动窗口 resetsAt 顺延 300 秒，仍属同一周期
+        assert!(anchor_is_active(&anchor, resets_at + 300, now + 300));
+        // 位移超过经过时间（重置时间被改到更晚）→ 失效
+        assert!(!anchor_is_active(&anchor, resets_at + 300 + 3600, now + 300));
+    }
+
+    #[test]
+    fn daily_budgets_follow_temp_boost() {
+        let normal = daily_budgets(&default_plan(), 10080);
+        let mut boosted_cfg = default_plan();
+        boosted_cfg.temp_boost = true;
+        let boosted = daily_budgets(&boosted_cfg, 10080);
+        assert_eq!(normal.len(), boosted.len());
+        // 加速后前期权重更大（更快消耗），总权重仍约 100
+        assert!(boosted[0].weight_percent > normal[0].weight_percent);
+        let sum: f64 = boosted.iter().map(|d| d.weight_percent).sum();
+        approx(sum, 100.0);
+        for (n, b) in normal.iter().zip(&boosted) {
+            assert!((n.weight_percent - b.weight_percent).abs() > 1e-6);
+        }
     }
 }

@@ -32,12 +32,17 @@ pub fn init(path: &Path) {
 }
 
 /// 轮转：当前日志改名为 `<path>.1`（覆盖旧备份），再新建空文件。
+/// 改名失败（文件被占用等）时继续写原文件，并按实际文件大小记录计数，下次写入仍会重试轮转。
 fn rotate(logger: &mut Logger) {
     logger.file = None;
     let backup = logger.path.with_extension("log.1");
-    let _ = std::fs::rename(&logger.path, backup);
+    let renamed = std::fs::rename(&logger.path, backup).is_ok();
     logger.file = OpenOptions::new().create(true).append(true).open(&logger.path).ok();
-    logger.written = 0;
+    logger.written = if renamed {
+        0
+    } else {
+        logger.file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()).unwrap_or(0)
+    };
 }
 
 pub fn write(level: &str, args: std::fmt::Arguments<'_>) {

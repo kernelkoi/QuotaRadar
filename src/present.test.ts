@@ -3,21 +3,13 @@ import assert from 'node:assert/strict';
 import {
   barPlan,
   barTone,
-  clashDailyAvg,
-  clashDailyTooltip,
-  clashIdealDelta,
-  clashIdealTooltip,
-  clashPerDayParts,
-  clashTodayDelta,
-  clashTodayLabel,
-  clashTodayStatus,
-  clashUsedLabel,
-  fmtQuotaTotal,
   deviationDirText,
   deviationText,
   fmtQuotaBytes,
+  fmtQuotaTotal,
   isShortWindow,
   pctNumber,
+  quotaBytesParts,
   ratioBasisText,
   ratioMainText,
   ratioPctText,
@@ -218,155 +210,16 @@ test('ratioMainText / ratioBasisText：换算文案与估算依据', () => {
   assert.equal(ratioTooltip(ranged), '按本机 1 天历史采样估算 · 约 6.4 个/周 · 各 5 小时周期 21.7%–38.7%');
 });
 
-test('clashTodayDelta：今日剩余 / 今日超支带符号，无今日明细返回 null', () => {
+test('quotaBytesParts / fmtQuotaBytes / fmtQuotaTotal：字节额度统一按 1024 换算', () => {
   const GB = 1024 ** 3;
-  const base = {
-    perDayBytes: 17 * GB,
-    remainingBytes: 60 * GB,
-    totalBytes: 100 * GB,
-    usedBytes: 40 * GB,
-    daysLeft: 3.5,
-    usedPct: 40,
-    todayUsedBytes: 5 * GB,
-    todayPct: (5 / 17) * 100,
-    todayRemainingBytes: 12 * GB,
-  };
-  assert.deepEqual(clashTodayDelta(base), { bytes: 12 * GB, over: false, text: '今日剩余 12.0 GB' });
-  assert.deepEqual(
-    clashTodayDelta({ ...base, todayUsedBytes: 20 * GB, todayPct: (20 / 17) * 100, todayRemainingBytes: 0 }),
-    { bytes: 3 * GB, over: true, text: '今日超支 3.00 GB' }
-  );
-  assert.equal(clashTodayDelta({ ...base, todayUsedBytes: null, todayPct: null, todayRemainingBytes: null }), null);
-});
-
-test('clashIdealDelta：理想累计已用 − 实际已用，正数还可以多用、负数已多用', () => {
-  const GB = 1024 ** 3;
-  const DAY = 86400;
-  const NOW = 1_800_000_000;
-  // 周期 10 天，已过 30%（3 天），总额 100 GB → 理想已用 30 GB
-  const resetsAt = NOW + 7 * DAY;
-  const pool = (used: number, opts: { minutes?: number | null; resetsAt?: number | null; platform?: string } = {}): PoolView => {
-    const p = poolOf('clash-panel', 'live');
-    return {
-      ...p,
-      snapshot: {
-        ...p.snapshot,
-        platform: opts.platform ?? 'clash',
-        total_bytes: 100 * GB,
-        used_bytes: used,
-        windows: [
-          {
-            kind: 'billing',
-            label: '套餐额度',
-            used_percent: 0,
-            remaining_percent: 0,
-            window_minutes: opts.minutes === undefined ? 10 * 1440 : opts.minutes,
-            resets_at: opts.resetsAt === undefined ? resetsAt : opts.resetsAt,
-          },
-        ],
-      },
-      windows: [
-        {
-          ...(p.windows[0] ?? ({} as WindowView)),
-          window: {
-            kind: 'billing',
-            label: '套餐额度',
-            used_percent: 0,
-            remaining_percent: 0,
-            window_minutes: opts.minutes === undefined ? 10 * 1440 : opts.minutes,
-            resets_at: opts.resetsAt === undefined ? resetsAt : opts.resetsAt,
-          },
-        } as WindowView,
-      ],
-    };
-  };
-  // 实际已用 20 GB < 理想 30 GB → 还可以多用 10 GB
-  const saved = clashIdealDelta(pool(20 * GB), NOW);
-  assert.ok(saved);
-  assert.equal(saved!.text, '还可以多用 10.0 GB');
-  assert.equal(saved!.tone, 'ok');
-  assert.ok(Math.abs(saved!.idealUsedBytes / GB - 30) < 1e-6);
-  assert.ok(Math.abs(saved!.progressPct - 30) < 1e-6);
-  assert.equal(
-    clashIdealTooltip(saved!),
-    '理想已用 30.0 GB（周期进度 30.0%）− 实际已用 20.0 GB；正数为还可以多用，负数为已超出理想'
-  );
-  // 实际已用 40 GB > 理想 30 GB → 已多用 10 GB
-  const over = clashIdealDelta(pool(40 * GB), NOW);
-  assert.equal(over!.text, '已多用 10.0 GB');
-  assert.equal(over!.tone, 'warn');
-  // 实际已用恰好等于理想已用 → 持平
-  const flat = clashIdealDelta(pool(30 * GB), NOW);
-  assert.equal(flat!.text, '与理想持平');
-  assert.equal(flat!.tone, 'muted');
-  // 缺周期时长、已到期、非机场平台返回 null
-  assert.equal(clashIdealDelta(pool(20 * GB, { minutes: null }), NOW), null);
-  assert.equal(clashIdealDelta(pool(20 * GB, { resetsAt: NOW - 60 }), NOW), null);
-  assert.equal(clashIdealDelta(pool(20 * GB, { platform: 'antigravity' }), NOW), null);
-});
-
-test('clashDailyAvg：剩余额度 ÷ 剩余天数，附已用占比；缺数据或已到期返回 null', () => {
-  const GB = 1024 ** 3;
-  const clashPool = (total: number | null, used: number | null, resetsAt: number | null, todayUsed: number | null = null): PoolView => {
-    const p = poolOf('clash-panel', 'live');
-    return {
-      ...p,
-      today_used_bytes: todayUsed,
-      snapshot: {
-        ...p.snapshot,
-        platform: 'clash',
-        total_bytes: total,
-        used_bytes: used,
-        windows: [{ kind: 'billing', label: '本周期流量额度', used_percent: 0, remaining_percent: 0, window_minutes: null, resets_at: resetsAt }],
-      },
-    };
-  };
-  // 剩 60 GB，还有 3.5 天 → 约 17.14 GB/天；已用 40%；今天已用 5 GB
-  const r = clashDailyAvg(clashPool(100 * GB, 40 * GB, NOW + 3.5 * 86400, 5 * GB), NOW);
-  assert.ok(r);
-  assert.ok(Math.abs(r!.perDayBytes / GB - 60 / 3.5) < 1e-6);
-  assert.ok(Math.abs(r!.usedPct - 40) < 1e-9);
-  assert.equal(r!.todayUsedBytes, 5 * GB);
-  assert.ok(Math.abs(r!.todayPct! - (5 / (60 / 3.5)) * 100) < 1e-6);
-  assert.ok(Math.abs(r!.todayRemainingBytes! / GB - (60 / 3.5 - 5)) < 1e-6);
-  assert.equal(fmtQuotaBytes(r!.perDayBytes), '17.1 GB');
-  assert.equal(fmtQuotaBytes(r!.todayUsedBytes!), '5.00 GB');
-  assert.equal(clashDailyTooltip(r!), '剩余 60.0 GB ÷ 剩余 3.5 天，按到期前每天平均可用估算');
-  // 没有今日明细时今日相关字段为 null
-  const noToday = clashDailyAvg(clashPool(100 * GB, 40 * GB, NOW + 3.5 * 86400), NOW);
-  assert.equal(noToday!.todayUsedBytes, null);
-  assert.equal(noToday!.todayPct, null);
-  assert.equal(noToday!.todayRemainingBytes, null);
+  assert.deepEqual(quotaBytesParts(0.5 * GB), { value: '512', unit: 'MB' });
+  assert.deepEqual(quotaBytesParts(2.5 * GB), { value: '2.50', unit: 'GB' });
+  assert.deepEqual(quotaBytesParts(17.14 * GB), { value: '17.1', unit: 'GB' });
   // 小于 1 GB 用 MB
   assert.equal(fmtQuotaBytes(0.5 * GB), '512 MB');
   assert.equal(fmtQuotaBytes(2.5 * GB), '2.50 GB');
-  assert.deepEqual(clashPerDayParts(r!), { value: '17.1', unit: 'GB/天' });
-  assert.deepEqual(
-    clashPerDayParts({ perDayBytes: 0.5 * GB, remainingBytes: 0.5 * GB, totalBytes: GB, usedBytes: 0.5 * GB, daysLeft: 1, usedPct: 0, todayUsedBytes: null, todayPct: null, todayRemainingBytes: null }),
-    { value: '512', unit: 'MB/天' }
-  );
-  // 套餐已用 / 今日已用文案与状态
-  assert.equal(r!.totalBytes, 100 * GB);
-  assert.equal(r!.usedBytes, 40 * GB);
+  // 整数 GB 不带小数（200 GB），否则保留 1 位（100.5 GB）
   assert.equal(fmtQuotaTotal(200 * GB), '200 GB');
   assert.equal(fmtQuotaTotal(100.5 * GB), '100.5 GB');
   assert.equal(fmtQuotaTotal(0.5 * GB), '512 MB');
-  assert.equal(clashUsedLabel(r!), '已用 40.0 GB / 100 GB（40.0%）');
-  assert.equal(clashTodayLabel(r!), '今日已用 5.00 GB / 17.1 GB（29.2%）');
-  assert.equal(clashTodayLabel(noToday!), '今日已用 —（暂无今日明细）');
-  assert.deepEqual(clashTodayStatus(r!), { label: '正常', tone: 'ok' });
-  assert.deepEqual(clashTodayStatus(noToday!), { label: '暂无明细', tone: 'muted' });
-  assert.deepEqual(
-    clashTodayStatus({ ...r!, todayPct: 120 }),
-    { label: '今日偏快', tone: 'warn' }
-  );
-  assert.deepEqual(
-    clashTodayStatus({ ...r!, todayPct: 150 }),
-    { label: '今日超量', tone: 'bad' }
-  );
-  // 缺字节、缺到期时间、已到期、非机场平台均不显示
-  assert.equal(clashDailyAvg(clashPool(null, null, NOW + 86400), NOW), null);
-  assert.equal(clashDailyAvg(clashPool(100 * GB, 40 * GB, null), NOW), null);
-  assert.equal(clashDailyAvg(clashPool(100 * GB, 40 * GB, NOW - 60), NOW), null);
-  assert.equal(clashDailyAvg(poolOf('codex-app-server', 'live'), NOW), null);
 });

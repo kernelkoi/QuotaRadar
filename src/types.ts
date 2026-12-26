@@ -169,8 +169,10 @@ export interface PoolView {
   windows: WindowView[];
   intel_alert: IntelItem | null;
   ratio_estimate: RatioEstimate | null;
-  /** 机场套餐今天已用的流量（字节）；仅机场额度池有值 */
+  /** 机场套餐今天已用的流量（字节）；仅机场额度池有值，没有今天的每日明细时为 null（与真实的 0 区分） */
   today_used_bytes: number | null;
+  /** today_used_bytes 所属的北京时间日期（YYYY-MM-DD）；跨零点后前端据此丢弃仍属于昨天的缓存数据 */
+  today_used_date: string | null;
 }
 
 export interface ProviderRuntime {

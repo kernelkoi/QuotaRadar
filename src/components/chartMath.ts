@@ -177,15 +177,24 @@ export function plannerWindowStart(
   if (!resetsAt) return null;
   if (windowMinutes) return resetsAt - windowMinutes * 60;
   if (!samples.length) return null;
-  const first = Math.min(...samples.map((s) => s.captured_at));
+  // 不用 Math.min(...arr) 展开：超长窗口 + 多池叠加时数组可能超过调用参数上限
+  let first = samples[0].captured_at;
+  for (const s of samples) {
+    if (s.captured_at < first) first = s.captured_at;
+  }
   return first < resetsAt ? first : null;
 }
 
 /** 按数据范围自适应 Y 轴：至少 8 个百分点跨度，两侧留 padRatio 边距，并夹在 0–100 */
 export function fitYRange(vals: number[], padRatio: number): YRange {
   if (!vals.length) return { min: 0, max: 100 };
-  let mn = Math.min(...vals);
-  let mx = Math.max(...vals);
+  let mn = vals[0];
+  let mx = vals[0];
+  for (let i = 1; i < vals.length; i++) {
+    const v = vals[i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
   const minSpan = 8;
   if (mx - mn < minSpan) {
     const c = (mn + mx) / 2;

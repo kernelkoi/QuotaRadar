@@ -6,6 +6,7 @@ import { api } from './api';
 import type { Dashboard, IntelReadPayload, PoolView, WindowView } from './types';
 import { fmtClock, fmtDateTime, fmtRelative } from './format';
 import { sourceShort, sourceTone } from './present';
+import { beijingDayKey } from './clashBudget';
 import Icon from './components/Icon.vue';
 import OverviewView from './views/OverviewView.vue';
 import PoolDetailView from './views/PoolDetailView.vue';
@@ -71,8 +72,9 @@ async function refresh() {
   if (refreshing.value) return;
   refreshing.value = true;
   try {
-    // refresh_now 完成后端会发出 qr://updated，由监听统一重新加载，避免重复请求
     await api.refreshNow();
+    // 后端也会发 qr://updated，但事件可能丢失或晚到：这里主动兜底重拉一次（load 自带去重）
+    await load();
   } catch (e) {
     loadError.value = String(e);
   } finally {
@@ -196,6 +198,13 @@ watch([tab, detail], () => {
   if (contentEl.value) contentEl.value.scrollTop = 0;
 });
 
+// 跨北京时间零点：机场「今日用量」这类按自然日统计的数据随 dashboard 下发，必须在零点立即重拉，
+// 不能只更新倒计时而继续展示昨天的数据（后端同时返回数据所属日期，日期不符时前端按无数据处理）
+const beijingDay = computed(() => beijingDayKey(now.value));
+watch(beijingDay, () => {
+  void load();
+});
+
 function windowHandle() {
   try {
     return getCurrentWindow();
@@ -213,27 +222,35 @@ function closeWindow() {
   windowHandle()?.close().catch(() => undefined);
 }
 
+let disposed = false;
 onMounted(async () => {
   applyTheme();
   // 先注册监听再加载，避免错过启动时自动刷新发出的 qr://updated 事件
   try {
-    unlisten = await listen('qr://updated', () => load());
+    const un = await listen('qr://updated', () => load());
+    // 等待注册期间组件可能已卸载：立即注销，避免监听泄漏
+    if (disposed) un();
+    else unlisten = un;
   } catch {
     // 监听注册失败不阻止首屏加载与倒计时
   }
   await load();
-  startTick();
+  if (!disposed) startTick();
 });
 
 onUnmounted(() => {
-  if (unlisten) unlisten();
+  disposed = true;
+  if (unlisten) {
+    unlisten();
+    unlisten = null;
+  }
   if (tickTimer) window.clearInterval(tickTimer);
 });
 
 const unread = computed(() => dashboard.value?.unread_count ?? 0);
 const lastCycle = computed(() => dashboard.value?.runtime.last_provider_cycle_at ?? null);
 function provLabel(p: string) {
-  return p === 'codex' ? 'Codex' : p === 'agy' ? 'Antigravity' : p;
+  return p === 'codex' ? 'Codex' : p === 'agy' ? 'Antigravity' : p === 'clash' ? '机场额度' : p;
 }
 function stateText(s: string) {
   return s === 'ok' ? '正常' : s === 'error' ? '采集失败' : s === 'disabled' ? '已关闭' : s === 'unconfigured' ? '未配置' : '等待采集';
@@ -293,7 +310,8 @@ function onIntelRead(payload: IntelReadPayload) {
   intelRev++;
   const d = dashboard.value;
   if (!d) return;
-  d.unread_count = Math.min(d.unread_count, payload.unread);
+  // 以后端返回的最新未读数为准（而不是与旧值取较小值），期间新到情报也不会把角标压在旧低值
+  d.unread_count = Math.max(0, payload.unread);
   for (const p of d.pools) {
     const a = p.intel_alert;
     if (!a) continue;

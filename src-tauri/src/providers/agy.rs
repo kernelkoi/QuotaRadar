@@ -18,12 +18,34 @@ fn summarize_stderr(stderr: &[u8]) -> String {
     let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     let lower = line.to_ascii_lowercase();
     let mut cut = line.len();
-    for needle in ["bearer ", "token=", "password=", "secret=", "authorization:"] {
+    for needle in [
+        "bearer ",
+        "authorization:",
+        "cookie:",
+        "cookie=",
+        "token=",
+        "token: ",
+        "password=",
+        "password: ",
+        "passwd=",
+        "secret=",
+        "secret: ",
+        "api_key=",
+        "api_key: ",
+        "apikey=",
+        "api-key=",
+        "access_key",
+        "private_key",
+    ] {
         if let Some(pos) = lower.find(needle) {
-            cut = cut.min(pos + needle.len());
+            // 从关键字起始处截断，连同关键字与后面的凭证一起隐藏
+            cut = cut.min(pos);
         }
     }
-    let visible = if cut < line.len() { &line[..cut] } else { line };
+    let visible = if cut < line.len() { line[..cut].trim_end() } else { line };
+    if visible.is_empty() {
+        return "（已隐藏可能包含凭证的诊断内容）".to_string();
+    }
     let mut out: String = visible.chars().take(AGY_ERROR_DETAIL_MAX_CHARS).collect();
     if visible.chars().count() > AGY_ERROR_DETAIL_MAX_CHARS {
         out.push('…');
@@ -31,36 +53,13 @@ fn summarize_stderr(stderr: &[u8]) -> String {
     out
 }
 
-/// 代理刚启动/节点切换时，连接可能在 TLS 握手阶段被直接关闭，Go 侧报 `EOF`。
-fn is_network_like(lower: &str) -> bool {
-    [
-        "proxyconnect",
-        "connection refused",
-        "actively refused",
-        "connectex",
-        "no such host",
-        "i/o timeout",
-        "network is unreachable",
-        "connection reset",
-        "tls handshake timeout",
-        "unexpected eof",
-        ": eof",
-        "connection closed",
-        "connection aborted",
-        "broken pipe",
-        "forcibly closed",
-    ]
-    .iter()
-    .any(|n| lower.contains(n))
-}
-
 /// 根据退出码与 stderr 生成可操作的错误信息：网络/代理不可达时明确提示，
 /// 而不是笼统让人怀疑没装或没登录 agy。
+/// 网络错误判定复用 providers::is_transient_network_error，避免两处列表漂移。
 fn cli_failure_message(code: Option<i32>, stderr: &[u8]) -> String {
     let code = code.map(|c| c.to_string()).unwrap_or_else(|| "未知".into());
     let detail = summarize_stderr(stderr);
-    let lower = detail.to_ascii_lowercase();
-    let network_like = is_network_like(&lower);
+    let network_like = crate::providers::is_transient_network_error(&detail);
     let hint = if network_like {
         "无法连接网络或本机代理（代理可能尚未启动，稍后会自动重试）"
     } else {
@@ -184,21 +183,23 @@ pub fn mock_snapshot(now: i64) -> Option<PoolSnapshot> {
 const AGY_CLI_ATTEMPTS: u32 = 3;
 const AGY_CLI_RETRY_DELAY: Duration = Duration::from_millis(1500);
 
+fn agy_timeout_msg() -> String {
+    "读取 Antigravity 额度超时（agy usage 未在 45 秒内返回）".to_string()
+}
+
 /// 通过官方 Antigravity CLI 的只读命令 `agy usage --json` 采集真实额度。
 /// 使用 agy 自己的登录态，不读取/刷新凭证文件，不发模型推理请求。
 pub async fn collect_cli(now: i64) -> Result<Vec<PoolSnapshot>, String> {
-    let timeout_msg = || "读取 Antigravity 额度超时（agy usage 未在 45 秒内返回）".to_string();
     let deadline = tokio::time::Instant::now() + AGY_CLI_TIMEOUT;
     let mut attempt: u32 = 1;
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err(timeout_msg());
+            return Err(agy_timeout_msg());
         }
-        let raw = match tokio::time::timeout(remaining, run_usage_json()).await {
-            Err(_) => return Err(timeout_msg()),
-            Ok(Ok(raw)) => raw,
-            Ok(Err(msg)) => {
+        let raw = match run_usage_json(deadline).await {
+            Ok(raw) => raw,
+            Err(msg) => {
                 let transient = crate::providers::is_transient_network_error(&msg);
                 let delay = AGY_CLI_RETRY_DELAY * attempt;
                 if transient
@@ -236,10 +237,35 @@ fn cli_candidates() -> (Vec<String>, bool) {
     (list, false)
 }
 
-async fn run_usage_json() -> Result<String, String> {
+/// 结束子进程并清理整棵进程树（Windows 下 agy 可能再拉起子进程）。
+async fn cleanup_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        // 只在仍在运行时 taskkill，避免 PID 被复用时误杀无关进程
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .status()
+                .await;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+async fn run_usage_json(deadline: tokio::time::Instant) -> Result<String, String> {
     let (candidates, explicit) = cli_candidates();
     let mut last_err: Option<String> = None;
     for exe in &candidates {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(agy_timeout_msg());
+        }
         let mut cmd = Command::new(exe);
         cmd.args(["usage", "--json"])
             .stdin(Stdio::null())
@@ -261,45 +287,54 @@ async fn run_usage_json() -> Result<String, String> {
             }
             Err(e) => return Err(format!("无法启动 agy usage：{e}")),
         };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
+        let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let read_stdout = async {
-            if let Some(stdout) = stdout {
-                let mut limited = stdout.take(AGY_OUTPUT_LIMIT + 1);
-                let _ = limited.read_to_end(&mut out).await;
-            }
-        };
-        let read_stderr = async {
-            if let Some(mut stderr) = stderr {
-                // 持续读到 EOF 以排空管道，避免子进程因 stderr 写满而阻塞；只保留前 4 KiB。
-                let mut buf = [0u8; 1024];
-                loop {
-                    match stderr.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let room = AGY_STDERR_LIMIT as usize - err.len();
-                            if room > 0 {
-                                err.extend_from_slice(&buf[..n.min(room)]);
+        // 超时放在子进程作用域内：超时后 future 被丢弃但 child 仍由本函数持有，
+        // 可以立即清理整棵进程树，而不是只依赖 kill_on_drop 杀直接子进程。
+        let work = async {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let read_stdout = async {
+                if let Some(stdout) = stdout {
+                    let mut limited = stdout.take(AGY_OUTPUT_LIMIT + 1);
+                    let _ = limited.read_to_end(&mut out).await;
+                }
+            };
+            let read_stderr = async {
+                if let Some(mut stderr) = stderr {
+                    // 持续读到 EOF 以排空管道，避免子进程因 stderr 写满而阻塞；只保留前 4 KiB。
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match stderr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let room = AGY_STDERR_LIMIT as usize - err.len();
+                                if room > 0 {
+                                    err.extend_from_slice(&buf[..n.min(room)]);
+                                }
                             }
                         }
                     }
                 }
+            };
+            tokio::join!(read_stdout, read_stderr);
+            if out.len() as u64 > AGY_OUTPUT_LIMIT {
+                return Err("agy usage 输出超过 1 MiB 限制".into());
             }
+            let status = child.wait().await.map_err(|e| format!("等待 agy usage 退出失败：{e}"))?;
+            if !status.success() {
+                return Err(cli_failure_message(status.code(), &err));
+            }
+            String::from_utf8(out).map_err(|_| "agy usage 输出不是有效 UTF-8".to_string())
         };
-        tokio::join!(read_stdout, read_stderr);
-        if out.len() as u64 > AGY_OUTPUT_LIMIT {
-            // 输出超限时立即结束子进程，避免停止读取后子进程阻塞在管道写入
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err("agy usage 输出超过 1 MiB 限制".into());
-        }
-        let status = child.wait().await.map_err(|e| format!("等待 agy usage 退出失败：{e}"))?;
-        if !status.success() {
-            return Err(cli_failure_message(status.code(), &err));
-        }
-        return String::from_utf8(out).map_err(|_| "agy usage 输出不是有效 UTF-8".to_string());
+        let result = match tokio::time::timeout(remaining, work).await {
+            Ok(r) => r,
+            Err(_) => Err(agy_timeout_msg()),
+        };
+        // 正常退出时 try_wait 已有结果，不会 taskkill；超时 / 输出超限 / 提前返回时清理整棵进程树
+        cleanup_child(&mut child, pid).await;
+        return result;
     }
     Err(format!(
         "{}；请安装 Antigravity CLI ≥ 1.5.22 并登录，或设置环境变量 ANTIGRAVITY_CLI_PATH",
@@ -448,9 +483,14 @@ mod tests {
     fn cli_failure_stderr_is_redacted_and_single_line() {
         let stderr = b"debug line\nError: request failed Authorization: Bearer abcdef123456\n";
         let msg = cli_failure_message(Some(2), stderr);
-        assert!(msg.contains("Authorization:"));
+        assert!(msg.contains("request failed"), "{msg}");
+        assert!(!msg.contains("Authorization:"), "{msg}");
         assert!(!msg.contains("abcdef123456"), "{msg}");
         assert!(!msg.contains("debug line"), "只保留最后一条非空行：{msg}");
+        // 整行都是凭证时不能只剩关键字，要给出占位文本
+        let only_secret = cli_failure_message(Some(2), b"Bearer abcdef123456");
+        assert!(!only_secret.contains("abcdef123456"), "{only_secret}");
+        assert!(only_secret.contains("已隐藏"), "{only_secret}");
     }
 
     #[test]
