@@ -610,6 +610,10 @@ test('chartDailyBudget：只在每日明细与额度快照属于同一周期时�
   assert.equal(chartDailyBudget(budget({ minutes: null }), view()), null);
   // 周期已结束（等待新数据）
   assert.equal(chartDailyBudget(budget({}, S0 + 31 * DAY), view()), null);
+  // 周期已结束标记为 true 时，即使今日预算值仍在也不画参考线
+  const endedMarked = { ...b, cycle: { ...b.cycle, windowEnded: true } };
+  assert.notEqual(endedMarked.today.idealBytes, null);
+  assert.equal(chartDailyBudget(endedMarked, view()), null);
 });
 
 test('clashCardModel：正常 / 今日超预算 / 套餐耗尽 / 周期结束 / 数据缺失时的卡片文案与取色', () => {

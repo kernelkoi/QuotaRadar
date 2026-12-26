@@ -425,6 +425,44 @@ async fn panel_get_with_fallback(path: &str, cookie: &str) -> Result<serde_json:
     }).await
 }
 
+/// 解析面板每日明细对应的本周期起始日期（北京时间 YYYY-MM-DD）。优先级：
+/// 1. QuotaPilot 当前生效周期的 started_at（ends_at 与 nextResetAt 一致）；
+/// 2. 本机已保存的周期元数据：结束日期与本次一致时沿用其起始日期（重复同步不漂移）；
+/// 3. 已保存的上一周期实际时长推算新周期起点（面板接口没有周期长度字段）；
+/// 4. 兜底取本次明细最早的一天（空明细时取结束日期）。
+fn resolve_start_date(
+    store: &Store,
+    active_start: Option<i64>,
+    end_ts: Option<i64>,
+    end_date: &str,
+    rows: &[(String, i64, i64)],
+) -> String {
+    if let Some(ts) = active_start {
+        return shanghai_date(ts);
+    }
+    if let Some(meta) = load_cycle(store) {
+        if meta.end_date == end_date && !meta.start_date.is_empty() {
+            return meta.start_date;
+        }
+        if let (Some(prev_start), Some(prev_end), Some(end_ts)) = (
+            parse_shanghai_date_ts(&meta.start_date),
+            parse_shanghai_date_ts(&meta.end_date),
+            end_ts,
+        ) {
+            let duration = prev_end - prev_start;
+            if duration > 0 && meta.end_date != end_date {
+                let candidate = shanghai_date(end_ts - duration);
+                if candidate.as_str() < end_date {
+                    return candidate;
+                }
+            }
+        }
+    }
+    rows.first()
+        .map(|r| r.0.clone())
+        .unwrap_or_else(|| end_date.to_string())
+}
+
 async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
     let cookie = read_quotapilot_cookie()?;
     let sub = fetch_panel_subscribe().await?;
@@ -455,12 +493,16 @@ async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
     let end_date = end_ts
         .map(shanghai_date)
         .unwrap_or_else(|| rows.last().map(|r| r.0.clone()).unwrap_or_default());
-    // 周期开始日期优先用 QuotaPilot 当前生效周期（与回退路径口径一致），
-    // 避免面板返回跨周期历史明细时把上一周期流量算进本周期。
-    let start_date = end_ts
-        .and_then(active_cycle_start)
-        .map(shanghai_date)
-        .unwrap_or_else(|| rows[0].0.clone());
+    // 周期开始日期：优先用 QuotaPilot 当前生效周期（与回退路径口径一致），
+    // 其次沿用本机已记录的周期起点/上一周期时长推算，避免面板返回跨周期历史明细时
+    // 把上一周期流量算进本周期。详见 resolve_start_date。
+    let start_date = resolve_start_date(
+        store,
+        end_ts.and_then(active_cycle_start),
+        end_ts,
+        &end_date,
+        &rows,
+    );
     let n = store.upsert_quota_daily(&rows, "panel", crate::engine::now_ts());
     if n == 0 {
         return Err("每日明细写入本机数据库失败".into());
@@ -483,7 +525,8 @@ async fn fetch_from_panel(store: &Store) -> Result<usize, String> {
 /// 无论成功失败，5 分钟内不重复请求面板（失败原因缓存在 kv，期间界面直接读缓存）。
 fn fetch_due(store: &Store, now: i64) -> bool {
     match store.get_kv(FETCH_AT_KEY).and_then(|s| s.parse::<i64>().ok()) {
-        Some(last) => !(0..FETCH_MIN_INTERVAL_SECS).contains(&(now - last)),
+        // 时钟回拨（now < last）时允许立即同步一次，sync_inner 会把 FETCH_AT_KEY 写回 now 自愈
+        Some(last) => now < last || now - last >= FETCH_MIN_INTERVAL_SECS,
         None => true,
     }
 }
@@ -577,21 +620,65 @@ pub fn sync_from_quotapilot(store: &Store) -> Result<usize, String> {
     if n == 0 {
         return Err("每日明细写入本机数据库失败".into());
     }
+    // 没有生效周期时（套餐到期 / 周期尚未开始）不能沿用旧周期元数据：旧日期范围会把新同步的
+    // 明细全部过滤掉。此时取最近一条周期记录（缺失则沿用旧元数据）的套餐名与总量，
+    // 日期范围按本次明细重建。
+    let latest_plan: Option<(String, i64)> = if cycle.is_none() {
+        conn.query_row(
+            "SELECT plan_name, total_bytes FROM plan_cycles ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("读取 plan_cycles 失败：{e}"))?
+    } else {
+        None
+    };
+
+    let n = store.upsert_quota_daily(&rows, "quotapilot", crate::engine::now_ts());
+    if n == 0 {
+        return Err("每日明细写入本机数据库失败".into());
+    }
     // 明细写入成功后再更新周期元数据；日期统一按北京时间（与面板路径和 stored_cycle_start_ts 口径一致）
-    if let Some((plan_name, total, _reserved, started_at, ends_at)) = cycle {
-        let meta = QuotaCycleMeta {
+    let meta = match cycle {
+        Some((plan_name, total, _reserved, started_at, ends_at)) => QuotaCycleMeta {
             plan_name,
             total_bytes: total,
             start_date: shanghai_date(started_at),
             end_date: ends_at
                 .map(shanghai_date)
                 .unwrap_or_else(|| rows.last().map(|r| r.0.clone()).unwrap_or_default()),
-        };
-        if let Ok(json) = serde_json::to_string(&meta) {
-            store.set_kv(CYCLE_KEY, &json);
-        }
+        },
+        None => fallback_cycle_meta(load_cycle(store), latest_plan, &rows),
+    };
+    if let Ok(json) = serde_json::to_string(&meta) {
+        store.set_kv(CYCLE_KEY, &json);
     }
     Ok(n)
+}
+
+/// 没有生效周期时的周期元数据：日期范围取本次明细的最早/最晚一天，
+/// 套餐名与总量取最近一条周期记录，缺失时沿用旧元数据（再缺失则为空/0）。
+fn fallback_cycle_meta(
+    prev: Option<QuotaCycleMeta>,
+    latest_plan: Option<(String, i64)>,
+    rows: &[(String, i64, i64)],
+) -> QuotaCycleMeta {
+    let plan_name = latest_plan
+        .as_ref()
+        .map(|(name, _)| name.clone())
+        .or_else(|| prev.as_ref().map(|m| m.plan_name.clone()))
+        .unwrap_or_default();
+    let total_bytes = latest_plan
+        .map(|(_, total)| total)
+        .or_else(|| prev.as_ref().map(|m| m.total_bytes))
+        .unwrap_or(0);
+    QuotaCycleMeta {
+        plan_name,
+        total_bytes,
+        start_date: rows.first().map(|r| r.0.clone()).unwrap_or_default(),
+        end_date: rows.last().map(|r| r.0.clone()).unwrap_or_default(),
+    }
 }
 
 /// 机场套餐今日已用流量及其所属的北京时间日期。
@@ -823,5 +910,94 @@ mod tests {
         store.set_kv(CYCLE_KEY, r#"{"plan_name":"测试套餐","start_date":"bad","end_date":""}"#);
         assert_eq!(stored_cycle_start_ts_for(&store, end_day), None);
         assert_eq!(stored_cycle_start_ts_for(&Store::open_memory().unwrap(), end_day), None);
+    }
+
+    #[test]
+    fn resolve_start_date_prefers_active_then_stored_then_previous_duration() {
+        let rows: Vec<(String, i64, i64)> = vec![
+            ("2026-11-20".into(), 1, 1),
+            ("2026-12-01".into(), 2, 2),
+            ("2026-12-10".into(), 3, 3),
+        ];
+        // 1. QuotaPilot 生效周期的 started_at 优先
+        let store = Store::open_memory().unwrap();
+        store.set_kv(
+            CYCLE_KEY,
+            r#"{"plan_name":"测试套餐","total_bytes":10000,"start_date":"2026-11-01","end_date":"2026-12-31"}"#,
+        );
+        let active_ts = parse_shanghai_date_ts("2026-12-01").unwrap();
+        assert_eq!(
+            resolve_start_date(&store, Some(active_ts), Some(active_ts + 86400), "2026-12-02", &rows),
+            "2026-12-01"
+        );
+
+        // 2. 结束日期一致的已保存周期沿用其起始日期（重复同步不漂移）
+        assert_eq!(
+            resolve_start_date(&store, None, Some(active_ts), "2026-12-31", &rows),
+            "2026-11-01"
+        );
+
+        // 3. 结束日期对不上的旧周期不沿用起点，按上一周期实际时长（60 天）推算新起点
+        let new_end = parse_shanghai_date_ts("2027-01-31").unwrap() + 3600;
+        assert_eq!(
+            resolve_start_date(&store, None, Some(new_end), "2027-01-31", &rows),
+            "2026-12-02"
+        );
+
+        // 4. 没有可用元数据时兜底取明细最早一天；空明细取结束日期
+        let empty = Store::open_memory().unwrap();
+        assert_eq!(
+            resolve_start_date(&empty, None, Some(new_end), "2027-01-31", &rows),
+            "2026-11-20"
+        );
+        assert_eq!(
+            resolve_start_date(&empty, None, Some(new_end), "2027-01-31", &[]),
+            "2027-01-31"
+        );
+        // 没有 end_ts 且元数据无效时也走兜底
+        store.set_kv(CYCLE_KEY, r#"{"plan_name":"x","total_bytes":0,"start_date":"bad","end_date":"bad"}"#);
+        assert_eq!(resolve_start_date(&store, None, None, "2027-01-31", &rows), "2026-11-20");
+    }
+
+    #[test]
+    fn fallback_cycle_meta_rebuilds_dates_and_keeps_known_plan() {
+        let rows: Vec<(String, i64, i64)> = vec![
+            ("2026-12-01".into(), 1, 1),
+            ("2026-12-02".into(), 2, 2),
+        ];
+        let prev = QuotaCycleMeta {
+            plan_name: "旧套餐".into(),
+            total_bytes: 500,
+            start_date: "2026-11-01".into(),
+            end_date: "2026-11-30".into(),
+        };
+        // 最近一条周期记录优先于旧元数据
+        let meta = fallback_cycle_meta(Some(prev.clone()), Some(("新套餐".into(), 900)), &rows);
+        assert_eq!(meta.plan_name, "新套餐");
+        assert_eq!(meta.total_bytes, 900);
+        assert_eq!(meta.start_date, "2026-12-01");
+        assert_eq!(meta.end_date, "2026-12-02");
+        // 没有周期记录时沿用旧元数据的套餐名与总量
+        let meta = fallback_cycle_meta(Some(prev), None, &rows);
+        assert_eq!(meta.plan_name, "旧套餐");
+        assert_eq!(meta.total_bytes, 500);
+        // 两者都没有时为空/0
+        let meta = fallback_cycle_meta(None, None, &rows);
+        assert!(meta.plan_name.is_empty());
+        assert_eq!(meta.total_bytes, 0);
+        assert_eq!(meta.start_date, "2026-12-01");
+    }
+
+    #[test]
+    fn fetch_due_respects_interval_and_recovers_from_clock_rollback() {
+        let store = Store::open_memory().unwrap();
+        assert!(fetch_due(&store, 1000));
+        store.set_kv(FETCH_AT_KEY, "1000");
+        assert!(!fetch_due(&store, 1000 + FETCH_MIN_INTERVAL_SECS - 1));
+        assert!(fetch_due(&store, 1000 + FETCH_MIN_INTERVAL_SECS));
+        // 时钟回拨（now < last）时允许立即同步一次，写回 now 后恢复节流
+        assert!(fetch_due(&store, 500));
+        store.set_kv(FETCH_AT_KEY, "500");
+        assert!(!fetch_due(&store, 501));
     }
 }

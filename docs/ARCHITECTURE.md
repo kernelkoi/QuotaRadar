@@ -7,7 +7,7 @@ QuotaRadar 是本地优先的 AI 额度监控与重置情报雷达：Tauri 2（R
 ## Stack
 
 - **前端**：Vue 3 + TypeScript + Vite，单页四视图（总览 / 额度规划 / 重置情报 / 设置）另有从总览点入的额度详情子页，无路由库、无 UI 框架，图表为自绘 SVG。
-- **后端**：Rust（Tauri 2）模块化单体；SQLite（rusqlite bundled，WAL 模式）存于 `%APPDATA%\dev.quotaradar.app\quotaradar.db`。
+- **后端**：Rust（Tauri 2）模块化单体；SQLite（rusqlite bundled，WAL 模式）存于 `%LOCALAPPDATA%\dev.quotaradar.app\quotaradar.db`。
 - **外部依赖**：官方 `codex app-server`（stdio JSON-RPC）、官方 `agy usage --json`、tokenusage.dev 公开 JSON API、Windows 系统通知。
 
 ## Directory Layout

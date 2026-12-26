@@ -251,7 +251,7 @@ impl AppState {
         let (codex_res, agy_res, clash_res) = tokio::join!(
             collect_unless(codex_retry, providers::collect_codex(settings.codex_enabled)),
             collect_unless(agy_retry, providers::collect_agy(&settings, now)),
-            collect_unless(clash_retry, providers::collect_clash(&settings, now))
+            collect_unless(clash_retry, providers::collect_clash(&settings, &self.store, now))
         );
 
         for (platform, retry_at, res) in [
