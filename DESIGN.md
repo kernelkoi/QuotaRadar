@@ -4,6 +4,7 @@
 > 日期：2026-12-18  
 > 参考基准：`link-downloader` 实际运行界面与源码  
 > 目标：让 QuotaRadar 与 link-downloader 属于同一套 Claude Desktop 式设计体系，同时保留 QuotaRadar 全部现有功能、真实数据来源标记、主题切换与响应式能力。
+> **历史文档说明**：本文记录 2026-12-18 的视觉重构设计；其中出现的 `%APPDATA%\dev.quotaradar.app\quotaradar.db` 为当时的位置，现行数据库路径是 `%LOCALAPPDATA%\dev.quotaradar.app\quotaradar.db`（日志仍在 `%APPDATA%\dev.quotaradar.app\quotaradar.log`），以 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 为准。后续新增的流量页、代理流量双栏卡片等未反映在本文设计中。
 
 ---
 
@@ -15,7 +16,7 @@
 
 | 来源 | 文件 | 说明 |
 | --- | --- | --- |
-| link-downloader 主界面 | `docs/design/reference/link-main.png` | 实际运行 `D:\APP\链接解析下载器\LinkDownloader.exe` 截取 |
+| link-downloader 主界面 | `docs/design/reference/link-main.png` | 实际运行 link-downloader 桌面程序截取 |
 | link-downloader 设置面板 | `docs/design/reference/link-settings.png` | 实际运行后按 `Ctrl+,` 打开设置面板截取 |
 | QuotaRadar 总览（改造前） | `docs/design/before/overview.png` | 实际运行 `src-tauri/target/release/quotaradar.exe` 截取 |
 | QuotaRadar 额度规划（改造前） | `docs/design/before/planner.png` | 同上 |
@@ -26,7 +27,7 @@
 
 | 项目 | 位置 | 用途 |
 | --- | --- | --- |
-| link-downloader 源码 | `C:\Users\Lenovo\Documents\deepseek-harness\default-workspace\_reference\link-downloader\app\` | 颜色令牌、字体、样式表、自绘控件、布局尺寸 |
+| link-downloader 源码 | 本机 link-downloader 源码目录（外部设计参考，未纳入本仓库） | 颜色令牌、字体、样式表、自绘控件、布局尺寸 |
 | link-downloader 关键文件 | `app/theme.py`、`app/ui.py`、`app/gui.py`、`app/titlebar.py`、`app/settings_dialog.py`、`app/icons.py` | 设计规范提取 |
 | link-downloader 字体 | `docs/design/fonts/`（复制自运行目录 `_internal/app/fonts/`） | VDSans / VDSerif 与 OFL 许可 |
 | QuotaRadar 前端 | `src/style.css`、`src/App.vue`、`src/views/*.vue`、`src/components/*.vue` | 现状审计与改造范围 |

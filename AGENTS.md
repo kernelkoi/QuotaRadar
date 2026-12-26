@@ -10,19 +10,21 @@ QuotaRadar 是本地优先的 AI 额度管理与重置情报 Demo：Tauri 2（Ru
 
 | 模块 | 位置 | 职责 |
 | --- | --- | --- |
-| providers | `src-tauri/src/providers/` | 每个平台一个适配器：`codex.rs` 通过官方 `codex app-server` 只读 `account/rateLimits/read`；`agy.rs` 在 `cli` 模式下调用官方 `agy usage --json`（`CREATE_NO_WINDOW` 隐藏窗口，45 秒超时，1 MiB 输出上限，`AGY_CLI_DISABLE_AUTO_UPDATE=true`），并提供手动/模拟模式。新增平台时加一个文件并在 `providers/mod.rs` 的 `collect_*` 中汇总 |
+| providers | `src-tauri/src/providers/` | 每个平台一个适配器：`codex.rs` 通过官方 `codex app-server` 只读 `account/rateLimits/read`；`agy.rs` 在 `cli` 模式下调用官方 `agy usage --json`（`CREATE_NO_WINDOW` 隐藏窗口，45 秒超时，1 MiB 输出上限，`AGY_CLI_DISABLE_AUTO_UPDATE=true`），并提供手动/模拟模式；`clash_quota.rs` 读取机场套餐快照（面板 `/api/subscribe` 优先，失败回退 Clash Verge `profiles.yaml`）。新增平台时加一个文件并在 `providers/mod.rs` 的 `collect_*` 中汇总 |
 | planner | `src-tauri/src/planner.rs` | 纯函数：周期进度、前置/均匀曲线、计划剩余、状态判定、每日预算、消耗速度/ETA。修改必须同步单元测试 |
 | events | `src-tauri/src/events.rs` | 历史快照对比与异常分类；恢复类异常需二次采样确认（pending 存于 kv 表） |
 | intelligence | `src-tauri/src/intelligence/` | 每个数据源一个文件（`tokenusage.rs`）；按平台返回 `SourceResult`（成功带 `Vec<IntelItem>`、失败带错误信息，一个平台失败不影响其他平台），保留来源与可信度 |
-| storage | `src-tauri/src/storage.rs` | SQLite 表：`kv`、`samples`、`pool_state`、`intel`、`events`、`traffic_minute`、`traffic_host_hour`、`quota_daily`。库文件位于 **LocalAppData**（启动时若本地不存在则从旧 Roaming 位置迁移，`prepare_db_path`）；退出时 `wal_checkpoint(TRUNCATE)` 合并 WAL；`quick_check` 做完整性检查，未通过时自动重建流量表并 `REINDEX` 自愈（`repair_traffic_tables`）。schema 变更要兼容旧库（`CREATE TABLE IF NOT EXISTS` + 迁移）。**不要每次启动无条件删除 `<db>-shm`**：强杀后旧进程可能仍映射着它，删了重建会让新旧映射分叉写坏索引；仅在打开失败时兜底删除重试（`remove_stale_shm`） |
+| quota_history | `src-tauri/src/quota_history.rs` | 机场每日明细同步与双域名容灾：主站经本机代理 → 主站直连 → 备用站直连 → 备用站经本机代理，失败回退只读 QuotaPilot 本地库；周期元数据与错误存 `kv`；Cookie 只在内存中解密使用，仅发往两个 HTTPS 域名且禁止重定向 |
+| traffic | `src-tauri/src/traffic.rs` | 本机代理流量：固定 2 秒采样，只读 mihomo external-controller；不可用时回退系统物理网卡 `GetIfTable2`（含非代理流量、无域名归属），保留失败原因 |
+| storage | `src-tauri/src/storage.rs` | SQLite 表：`kv`、`samples`、`pool_state`、`intel`、`events`、`traffic_minute`、`traffic_host_hour`、`quota_daily`。库文件位于 **LocalAppData**（启动时若本地不存在则从旧 Roaming 位置迁移，`prepare_db_path`）；退出时 `wal_checkpoint(TRUNCATE)` 合并 WAL；`quick_check` 做完整性检查，仅流量表 / 其索引异常时自动重建并 `REINDEX` 自愈（`repair_traffic_tables`），其他表损坏保留提示。schema 变更要兼容旧库（`CREATE TABLE IF NOT EXISTS` + 迁移）。**不要每次启动无条件删除 `<db>-shm`**：强杀后旧进程可能仍映射着它，删了重建会让新旧映射分叉写坏索引；仅在打开失败时兜底删除重试（`remove_stale_shm`） |
 | scheduler | `src-tauri/src/scheduler.rs` | 后台循环：按设置间隔采集额度/情报、pending 二次采样（15s）、新情报与异常的系统通知。启动时及之后每 6 小时做一次数据库完整性检查，未通过时写日志、界面提示并发一次通知；仅当问题出在流量表 / 其索引时才自动重建流量表并 REINDEX 自愈，其他表损坏保留错误提示用户备份。每轮调度在独立任务中执行，单轮 panic 不会让后台循环停摆。窗口隐藏到托盘后继续运行 |
 | engine | `src-tauri/src/engine.rs` | `AppState`（设置、运行时状态、cycle 锁）、采集/情报周期、`Dashboard` / `PlannerView` / `HistoryView`（规划图「近 N 天」跨周期回看，采样按 `planner::group_by_cycle` 分周期）组装。采集连续失败按平台退避（2/4/8 倍间隔，上限取 30 分钟与一个采集间隔中的较大者，手动刷新不受限；网络/本机代理暂不可达这类瞬时错误前 8 次每 30 秒快速重试，调度器会按各平台 `retry_at` 提前唤醒）；保存设置后的即时采集通过 `force_*_cycle` 标记交给调度器执行，不另起任务 |
 | autostart | `src-tauri/src/autostart.rs` | 开机自启：用 `auto-launch` 只登记当前用户的 `HKCU\…\Run` 项（命令为程序路径 + `--autostart`，登录启动时窗口保持隐藏、只在托盘运行）。以设置 `autostart` 为准：`save_settings` 改动时先同步系统、成功才落库；启动时 `sync` 只补缺失或路径失效的登记，不覆盖任务管理器里的禁用。非正式 identifier 的实例自启项另起名称，开发 / 验证实例不会动正式版的登记 |
 | commands | `src-tauri/src/commands.rs` | 暴露给前端的 Tauri 命令（camelCase 参数由 Tauri 映射到 snake_case）。查询/落库类命令一律 `#[tauri::command(async)]` |
 | log / local_time | `src-tauri/src/log.rs`、`local_time.rs` | 滚动文件日志（app_data_dir 下 `quotaradar.log`，超过 512 KB 轮转为 `.log.1`；只记运行诊断，不记凭证）；本地时间格式化（事件详情与日志共用，`time` crate 的 `local-offset`） |
-| UI | `src/` | Vue 3 单页四视图（总览/规划/情报/设置）+ 额度详情页（`views/PoolDetailView.vue`，从总览卡片点入），无路由库、无 UI 框架、图表为自绘 SVG，图标统一用 `components/Icon.vue`。额度池展示辅助在 `present.ts`；机场流量的「本期 / 今日」预算与差额在 `clashBudget.ts`（纯函数：固定每日预算 `套餐总量 ÷ 周期天数`，与 AI 规划口径无关，总览 `components/ClashPoolCard.vue`、详情页、规划页共用同一份计算），图表计算（时间域、时间刻度、采样缺口、按日汇总、跨周期取值）在 `components/chartMath.ts`，悬停定位在 `components/useChartHover.ts`、宽度自适应在 `components/chartWidth.ts`，两个图表组件只负责渲染；规划图的视图选择由 `PlannerView` 持有并按窗口类型记在 localStorage |
+| UI | `src/` | Vue 3 单页五个侧栏视图（总览/额度规划/重置情报/流量/设置）+ 额度详情页（`views/PoolDetailView.vue`，从总览卡片点入），无路由库、无 UI 框架、图表为自绘 SVG，图标统一用 `components/Icon.vue`。额度池展示辅助在 `present.ts`；机场流量的「本期 / 今日」预算与差额在 `clashBudget.ts`（纯函数：固定每日预算 `套餐总量 ÷ 周期天数`，与 AI 规划口径无关，总览 `components/ClashPoolCard.vue`、详情页、规划页共用同一份计算），图表计算（时间域、时间刻度、采样缺口、按日汇总、跨周期取值）在 `components/chartMath.ts`，机场每日用量与固定预算参考线计算在 `components/quotaDaily.ts`（依赖 `clashBudget.ts`），悬停定位在 `components/useChartHover.ts`、宽度自适应在 `components/chartWidth.ts`，图表组件（`LineChart.vue`、`MultiLineChart.vue`、`QuotaTrendChart.vue`、`QuotaDailyChart.vue`）只负责渲染；规划图的视图选择由 `PlannerView` 持有并按窗口类型记在 localStorage |
 
-数据流：`scheduler` → `engine.run_provider_cycle_if_due / run_intel_cycle_if_due` → `providers` / `intelligence` → `storage` → 发出 `qr://updated` 事件 → 前端 `get_dashboard / get_planner / get_intel` 重新拉取（`get_history` 只在规划图切到「近 N 天」时按需调用；额度详情页复用 `get_dashboard` 的数据，不单独请求）。
+数据流：`scheduler` → `engine.run_provider_cycle_if_due / run_intel_cycle_if_due` → `providers` / `intelligence` → `storage` → 发出 `qr://updated` 事件 → 前端 `get_dashboard / get_planner / get_intel` 重新拉取（`get_history` 只在规划图切到「近 N 天」时按需调用；额度详情页复用 `get_dashboard` 的数据，不单独请求）。调度器另有两个独立循环：每 2 秒采样本机流量；每 30 秒检查机场每日明细并按 5 分钟节流同步，成功后发出 `qr://quota-daily`。
 
 ## 命令
 
@@ -62,14 +64,14 @@ cd src-tauri && cargo test     # 后端单元测试
 
 - 代码风格：Rust 2021 + `serde` 派生；函数保持纯逻辑可测试（参考 `planner.rs`、`events::classify`、`providers::codex::parse_rate_limits`）。
 - 新增/修改解析逻辑时：先用真实响应或脱敏 fixture 写测试，再改实现。Codex 协议可用 `codex app-server generate-json-schema --out <dir>` 核对方法名与字段。
-- 修改规划公式时同时更新：`planner.rs` 单元测试、`README.md` 的「规划算法」、`docs/RESEARCH.md` 第 6 节。
-- 修改机场流量预算 / 差额公式时同时更新：`clashBudget.test.ts`、`README.md` 的「规划算法 · 代理流量预算」、`docs/RESEARCH.md` 第 6 节。固定每日预算（`T / D`）、动态的「剩余时间日均可用」（剩余 ÷ 剩余天数）和按周期进度实时变化的本期理想是三个不同的指标，名称与计算不得混用；该口径只用于机场额度池，不套到 Codex / AGY。今日用量只取机场每日明细（机场计费口径），不得用本机代理流量监控的数据替代。
+- 修改规划公式时同时更新：`planner.rs` 单元测试、`README.md` 的「额度规划与计算说明」、`docs/RESEARCH.md` 第 6 节。
+- 修改机场流量预算 / 差额公式时同时更新：`clashBudget.test.ts`、`README.md` 的「机场流量预算」、`docs/RESEARCH.md` 第 6 节。固定每日预算（`T / D`）、动态的「剩余时间日均可用」（剩余 ÷ 剩余天数）和按周期进度实时变化的本期理想是三个不同的指标，名称与计算不得混用；该口径只用于机场额度池，不套到 Codex / AGY。今日用量只取机场每日明细（机场计费口径），不得用本机代理流量监控的数据替代。
 - 修改异常判定时同步 `events.rs` 测试（至少覆盖：正常重置、提前重置、接口抖动不误报、二次确认成功、账户切换）。
 - 前端类型（`src/types.ts`）需与 Rust 序列化结构一致；字段改名时两端一起改。
 - 新增 Tauri 命令需在 `lib.rs` 的 `generate_handler!` 注册；新增权限需改 `src-tauri/capabilities/default.json`。查询/落库类命令必须声明为 `#[tauri::command(async)]` 或 `async fn`：同步命令在主线程内联执行，SQLite 操作会阻塞窗口消息循环。
 - 设置相关结构体（`Settings` / `PlanConfig` / `AgyManual` 等）使用结构体级 `#[serde(default)]`，新增字段时保持这一点，否则旧库设置会整份解析失败并被回退为默认值。
 - 生产 CSP 不允许内联样式：模板里不要写静态 `style="…"`，改用 class；展示逻辑优先抽成纯函数（`format.ts` / `present.ts` / `chartMath.ts`），用 `pnpm test` 覆盖。
-- 图表的时间域、刻度、采样缺口、按日汇总等计算都放在 `components/chartMath.ts`，两个图表组件只做渲染，不要各写一份。涉及本地时间的测试（自然日刻度、按日汇总）用 `new Date(年, 月, 日, …)` 构造时间戳，不要写死 UTC 时间戳：CI 跑在 UTC 环境里。
+- 图表的时间域、刻度、采样缺口、按日汇总、跨周期取值等计算放在 `components/chartMath.ts`，机场每日用量与固定预算参考线计算放在 `components/quotaDaily.ts`；`LineChart.vue`、`MultiLineChart.vue`、`QuotaTrendChart.vue`、`QuotaDailyChart.vue` 只做渲染，不要各写一份。涉及本地时间的测试（自然日刻度、按日汇总）用 `new Date(年, 月, 日, …)` 构造时间戳，不要写死 UTC 时间戳：CI 跑在 UTC 环境里。
 - 设置里的开机自启开关只在 Rust 侧生效（`save_settings` → `autostart::apply`），没有也不需要前端权限；验证它时用非正式 identifier 的实例，自启项名称按 identifier 区分，不会碰正式版的登记。
 - 被 `*.test.ts` 加载的纯模块，彼此之间的相对导入要带 `.ts` 扩展名（如 `import { fmtDuration } from './format.ts'`）：Node 直接执行时不解析省略扩展名的路径。
 - 不引入微服务、Docker、云依赖；前端新增依赖前先确认必要性（当前仅 vue + @tauri-apps/api；测试用 Node 自带的 node:test，不引入测试框架）。
