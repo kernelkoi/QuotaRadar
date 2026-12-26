@@ -81,7 +81,7 @@ pnpm test           # 前端单元测试（Node 自带测试运行器，覆盖�
 pnpm build          # vue-tsc 类型检查 + 前端构建
 ```
 
-本地数据位置：`%APPDATA%\dev.quotaradar.app\quotaradar.db`（SQLite，WAL 模式）。同目录下的 `quotaradar.log` 是运行诊断日志（数据库错误、采集失败原因；超过 512 KB 轮转为 `.log.1`，不含任何凭证）。删除该目录即可重置全部本地数据。
+本地数据位置：`%LOCALAPPDATA%\dev.quotaradar.app\quotaradar.db`（SQLite，WAL 模式）。`%APPDATA%\dev.quotaradar.app\quotaradar.log` 是运行诊断日志（数据库错误、采集失败原因；超过 512 KB 轮转为 `.log.1`，不含任何凭证）。删除这两个目录即可重置全部本地数据。
 
 应用启动时及之后每 6 小时做一次数据库完整性检查；未通过时界面顶部会提示、日志里有问题详情，并按通知开关发送一次系统通知。
 

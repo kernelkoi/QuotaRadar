@@ -462,8 +462,8 @@ function onIntelRead(payload: IntelReadPayload) {
             <div class="body">
               <div class="notice-title">数据库完整性检查未通过</div>
               <div class="notice-text">
-                本地数据库可能已受损：额度历史与情报不一定完整，采集与规划仍会继续。请查看运行日志（<code>%APPDATA%\dev.quotaradar.app\quotaradar.log</code>）并备份同目录下的
-                <code>quotaradar.db</code>。详情：{{ dashboard.runtime.db_integrity_error }}
+                本地数据库可能已受损：额度历史与情报不一定完整，采集与规划仍会继续。请查看运行日志（<code>%APPDATA%\dev.quotaradar.app\quotaradar.log</code>）并备份数据库
+                <code>%LOCALAPPDATA%\dev.quotaradar.app\quotaradar.db</code>。详情：{{ dashboard.runtime.db_integrity_error }}
               </div>
             </div>
           </div>

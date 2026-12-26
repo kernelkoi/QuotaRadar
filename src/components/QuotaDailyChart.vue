@@ -177,7 +177,9 @@ const hoverDay = computed<DailyTimelineDay | null>(() => {
 });
 const hoverX = computed(() => (hoverDay.value ? x(hoverDay.value.ts) : null));
 const hoverValue = computed(() => hoverDay.value?.cumulative ?? hoverDay.value?.forecast ?? null);
-const hoverIsForecast = computed(() => hoverDay.value !== null && hoverDay.value.cumulative === null);
+const hoverIsForecast = computed(
+  () => hoverDay.value !== null && hoverDay.value.cumulative === null && hoverDay.value.forecast !== null,
+);
 /** 悬停日期相对固定理想预算的差额；没有预算时为 null（提示框不显示这一列） */
 const hoverBudget = computed(() => (hoverDay.value ? dayBudgetText(hoverDay.value.dayBytes, budget.value) : null));
 </script>

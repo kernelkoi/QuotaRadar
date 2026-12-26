@@ -302,6 +302,8 @@ function clamp01(v: number): number {
 /** 每日图表的固定预算参考线：仅当每日明细与额度快照属于同一周期时给出，避免把当前预算套到别的周期 */
 export function chartDailyBudget(b: ClashBudget | null, view: QuotaDailyView | null): number | null {
   if (!b || !view || !view.available) return null;
+  // 周期已结束（窗口过期）时旧周期图不再画预算参考线
+  if (b.cycle.windowEnded) return null;
   const ideal = b.today.idealBytes;
   const end = b.cycle.end;
   if (ideal === null || end === null) return null;
