@@ -24,7 +24,7 @@ const model = computed(() => {
 const windowKind = computed(() => props.pool.windows[0]?.window.kind ?? '');
 const detailTitle = computed(() => `查看${props.pool.windows[0]?.window.label ?? '套餐'}详情`);
 
-/** 大数字右侧的「已用 xx%」按醒目元素展示（.w-pct + 状态色）；其余说明（暂无今日明细 / 理想预算未知 / 已用 —）保持小号灰字 */
+/** 大数字右侧的「已用 xx%」按醒目元素展示（.w-pct，卡片原有灰色系）；其余说明（暂无今日明细 / 理想预算未知 / 已用 —）保持小号灰字 */
 function isPctSub(sub: string): boolean {
   return sub.startsWith('已用 ') && !sub.endsWith('—');
 }
@@ -47,7 +47,7 @@ function isPctSub(sub: string): boolean {
 
       <span class="w-num-row">
         <span class="w-num" :class="model.cycle.sizeClass">
-          {{ model.cycle.value }}<span class="w-unit">{{ model.cycle.unit }}</span><span v-if="isPctSub(model.cycle.sub)" class="w-pct" :class="model.cycle.deltaTone">{{ model.cycle.sub }}</span><span v-else class="w-sub">{{ model.cycle.sub }}</span>
+          {{ model.cycle.value }}<span class="w-unit">{{ model.cycle.unit }}</span><span v-if="isPctSub(model.cycle.sub)" class="w-pct">{{ model.cycle.sub }}</span><span v-else class="w-sub">{{ model.cycle.sub }}</span>
         </span>
       </span>
 

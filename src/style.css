@@ -1257,25 +1257,16 @@ code {
   font-weight: 500;
   color: var(--text3);
 }
-/* 机场卡片大数字右侧的「已用 xx%」：与大数字同级偏小、字重更重，按状态着色（低于理想为绿、超出理想为橙） */
+/* 机场卡片大数字右侧的「已用 xx%」：与大数字同级偏小、字重更重，保持卡片原有灰色系 */
 .w-pct {
   margin-left: 10px;
   font-size: 22px;
   font-weight: 700;
   line-height: 1.08;
   letter-spacing: -0.5px;
-  color: var(--text2);
+  color: var(--text3);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-.w-pct.ok {
-  color: var(--ok);
-}
-.w-pct.warn {
-  color: var(--warn);
-}
-.w-pct.muted {
-  color: var(--text3);
 }
 .window .progress {
   margin-top: 6px;
