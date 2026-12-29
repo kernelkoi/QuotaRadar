@@ -781,7 +781,8 @@ impl Store {
         }
     }
 
-    pub fn list_intel(&self, platform: Option<&str>, unread_only: bool, limit: i64) -> Vec<IntelItem> {
+    /// 查询情报；SQL 出错时返回 Err（命令层据此把「无数据」与「读库失败」区分开返回前端）。
+    pub fn list_intel(&self, platform: Option<&str>, unread_only: bool, limit: i64) -> rusqlite::Result<Vec<IntelItem>> {
         let c = self.conn.lock().unwrap();
         let mut sql = String::from(
             "SELECT uid,source,platform,post_id,url,event_type,reset_type,title,summary,posted_at,discovered_at,credibility,is_read FROM intel WHERE 1=1",
@@ -796,14 +797,10 @@ impl Store {
         }
         sql.push_str(" ORDER BY posted_at DESC LIMIT ?");
         args.push(Box::new(limit));
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = c.prepare(&sql) {
-            let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
-            if let Ok(rows) = stmt.query_map(refs.as_slice(), map_intel_row) {
-                out = rows.flatten().collect();
-            }
-        }
-        out
+        let mut stmt = c.prepare(&sql)?;
+        let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let rows = stmt.query_map(refs.as_slice(), map_intel_row)?;
+        Ok(rows.flatten().collect())
     }
 
     /// 某平台最近 48 小时内的未读官方重置类公告（用于总览卡片提醒）。
@@ -1092,7 +1089,7 @@ mod tests {
         assert!(s.upsert_intel(&item2));
         assert_eq!(s.unread_count(), 1);
         // 按发布时间倒序
-        let list = s.list_intel(Some("codex"), false, 10);
+        let list = s.list_intel(Some("codex"), false, 10).unwrap();
         assert_eq!(list[0].uid, "tokenusage:codex:1");
         s.mark_intel_read(None, None);
         assert_eq!(s.unread_count(), 0);
@@ -1109,8 +1106,16 @@ mod tests {
         codex.is_read = false;
         assert!(s.upsert_intel(&codex));
         s.mark_intel_read(None, Some("agy"));
-        assert_eq!(s.list_intel(Some("agy"), true, 10).len(), 0);
-        assert_eq!(s.list_intel(Some("codex"), true, 10).len(), 1);
+        assert_eq!(s.list_intel(Some("agy"), true, 10).unwrap().len(), 0);
+        assert_eq!(s.list_intel(Some("codex"), true, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn intel_list_empty_is_ok_not_error() {
+        // 空库查询返回 Ok(空列表)：与读库失败（Err）可区分
+        let s = Store::open_memory().unwrap();
+        assert!(s.list_intel(None, false, 10).is_ok());
+        assert!(s.list_intel(None, false, 10).unwrap().is_empty());
     }
 
     #[test]

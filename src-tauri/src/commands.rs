@@ -45,9 +45,13 @@ pub fn stop_reset_card_plan(state: State<'_, Arc<AppState>>, platform: String, p
     stop_card_plan(&state, &platform, &pool_id, &window_kind)
 }
 
+/// 情报列表：读库失败时返回 Err（前端 invoke 拒绝即可区分「无数据」与「数据库故障」）。
 #[tauri::command(async)]
-pub fn get_intel(state: State<'_, Arc<AppState>>, platform: Option<String>, unread_only: bool) -> Vec<IntelItem> {
-    state.store.list_intel(platform.as_deref(), unread_only, 200)
+pub fn get_intel(state: State<'_, Arc<AppState>>, platform: Option<String>, unread_only: bool) -> Result<Vec<IntelItem>, String> {
+    state
+        .store
+        .list_intel(platform.as_deref(), unread_only, 200)
+        .map_err(|e| format!("读取本地情报数据库失败：{e}"))
 }
 
 /// 标记已读并返回最新未读数。不广播 qr://updated：调用方用返回值就地更新角标，
