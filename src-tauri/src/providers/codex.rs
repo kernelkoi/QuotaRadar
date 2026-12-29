@@ -244,21 +244,13 @@ fn parse_window(w: &Value) -> Option<QuotaWindow> {
     let used = used.clamp(0.0, 100.0);
     let mins = w.get("windowDurationMins").and_then(|v| v.as_i64()).filter(|m| *m > 0);
     let resets_at = w.get("resetsAt").and_then(|v| v.as_i64());
-    let (kind, label) = match mins {
-        Some(m) if m == WINDOW_SHORT => ("short".to_string(), "5 小时额度".to_string()),
-        Some(m) if m == WINDOW_WEEKLY => ("weekly".to_string(), "周额度".to_string()),
-        Some(m) => {
-            let hours = m as f64 / 60.0;
-            let text = if hours >= 48.0 {
-                format!("{:.0} 天额度", hours / 24.0)
-            } else if (hours.fract()).abs() < 1e-6 {
-                format!("{:.0} 小时额度", hours)
-            } else {
-                format!("{:.1} 小时额度", hours)
-            };
-            if m <= 1440 { ("short".to_string(), text) } else { ("weekly".to_string(), text) }
-        }
-        None => ("other".to_string(), "额度窗口".to_string()),
+    // 官方返回的 kind 字段优先消歧；只有 kind 缺失时才按窗口时长推断，
+    // 中间时长（1441–10079 分钟）标 middle，不默认 weekly。
+    let (kind, label) = match w.get("kind").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        Some("short") => ("short".to_string(), "5 小时额度".to_string()),
+        Some("weekly") => ("weekly".to_string(), "周额度".to_string()),
+        Some(k) => (k.to_string(), window_label(mins)),
+        None => infer_window_kind(mins),
     };
     Some(QuotaWindow {
         kind,
@@ -268,6 +260,32 @@ fn parse_window(w: &Value) -> Option<QuotaWindow> {
         window_minutes: mins,
         resets_at,
     })
+}
+
+/// 按时长生成展示文案（300 分钟 = 5 小时额度、10080 分钟 = 周额度的专属文案由调用方给出）。
+fn window_label(mins: Option<i64>) -> String {
+    let Some(m) = mins else { return "额度窗口".to_string() };
+    let hours = m as f64 / 60.0;
+    if hours >= 48.0 {
+        format!("{:.0} 天额度", hours / 24.0)
+    } else if (hours.fract()).abs() < 1e-6 {
+        format!("{:.0} 小时额度", hours)
+    } else {
+        format!("{:.1} 小时额度", hours)
+    }
+}
+
+/// 官方未返回 kind 时按时长推断：300 分钟为 5 小时额度、10080 分钟为周额度；
+/// 不超过一天（1440 分钟）的窗口归 short；超过一天但不足一周的中间时长标 middle，
+/// 不默认 weekly，避免 1441–10079 分钟被误标为周额度。
+fn infer_window_kind(mins: Option<i64>) -> (String, String) {
+    match mins {
+        Some(m) if m == WINDOW_SHORT => ("short".to_string(), "5 小时额度".to_string()),
+        Some(m) if m == WINDOW_WEEKLY => ("weekly".to_string(), "周额度".to_string()),
+        Some(m) if m <= 1440 => ("short".to_string(), window_label(Some(m))),
+        Some(m) => ("middle".to_string(), window_label(Some(m))),
+        None => ("other".to_string(), "额度窗口".to_string()),
+    }
 }
 
 fn parse_reset_credits(v: Option<&Value>) -> Option<ResetCredits> {
@@ -377,6 +395,47 @@ mod tests {
         assert_eq!(pools[1].windows[0].remaining_percent, 0.0);
         assert_eq!(pools[1].windows[0].kind, "short");
         assert!(pools[0].reset_credits.is_none());
+    }
+
+    #[test]
+    fn official_kind_field_wins_over_duration() {
+        // 官方 kind 优先于时长推断：时长是中间窗口但 kind=weekly 时按 weekly
+        let raw = json!({
+            "rateLimitsByLimitId": {
+                "codex": { "primary": { "usedPercent": 10, "windowDurationMins": 4320, "kind": "weekly", "resetsAt": 100 } }
+            }
+        });
+        let pools = parse_rate_limits(&raw, 50).unwrap();
+        assert_eq!(pools[0].windows[0].kind, "weekly");
+        // 官方 kind=short 优先于 10080 分钟的时长
+        let raw = json!({
+            "rateLimitsByLimitId": {
+                "codex": { "primary": { "usedPercent": 10, "windowDurationMins": 10080, "kind": "short", "resetsAt": 100 } }
+            }
+        });
+        let pools = parse_rate_limits(&raw, 50).unwrap();
+        assert_eq!(pools[0].windows[0].kind, "short");
+    }
+
+    #[test]
+    fn middle_duration_without_kind_is_middle() {
+        // 1441–10079 分钟且没有 kind：标 middle，不默认 weekly
+        let raw = json!({
+            "rateLimitsByLimitId": {
+                "codex": { "primary": { "usedPercent": 10, "windowDurationMins": 4320, "resetsAt": 100 } }
+            }
+        });
+        let pools = parse_rate_limits(&raw, 50).unwrap();
+        assert_eq!(pools[0].windows[0].kind, "middle");
+        assert_eq!(pools[0].windows[0].label, "3 天额度");
+        // 恰好 10080 分钟仍是 weekly
+        let raw = json!({
+            "rateLimitsByLimitId": {
+                "codex": { "primary": { "usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 100 } }
+            }
+        });
+        let pools = parse_rate_limits(&raw, 50).unwrap();
+        assert_eq!(pools[0].windows[0].kind, "weekly");
     }
 
     #[test]
