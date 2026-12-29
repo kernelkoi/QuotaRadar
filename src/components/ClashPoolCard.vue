@@ -93,7 +93,7 @@ function isPctSub(sub: string): boolean {
 
       <span class="w-num-row">
         <span class="w-num" :class="model.today.sizeClass">
-          {{ model.today.value }}<span class="w-unit">{{ model.today.unit }}</span><span v-if="isPctSub(model.today.sub)" class="w-pct" :class="model.today.deltaTone">{{ model.today.sub }}</span><span v-else class="w-sub">{{ model.today.sub }}</span>
+          {{ model.today.value }}<span class="w-unit">{{ model.today.unit }}</span><span v-if="isPctSub(model.today.sub)" class="w-pct">{{ model.today.sub }}</span><span v-else class="w-sub">{{ model.today.sub }}</span>
         </span>
       </span>
 
