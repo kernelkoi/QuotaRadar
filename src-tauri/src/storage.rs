@@ -395,49 +395,33 @@ impl Store {
     }
 
     /// 保存一次成功采集：更新该池最新状态，并为每个窗口写入历史采样（同一事务，避免部分写入）。
-    pub fn save_pool_snapshot(&self, snap: &PoolSnapshot) {
+    /// 落库失败时返回 Err，由调用方把该平台标记为失败（前端可见），而不是静默继续显示 ok。
+    pub fn save_pool_snapshot(&self, snap: &PoolSnapshot) -> Result<(), String> {
         let c = self.conn.lock().unwrap();
-        let json = match serde_json::to_string(snap) {
-            Ok(j) => j,
-            Err(e) => {
-                crate::log::warning!("序列化额度快照失败：{e}");
-                return;
-            }
-        };
-        let tx = match c.unchecked_transaction() {
-            Ok(t) => t,
-            Err(e) => {
-                crate::log::warning!("开启 SQLite 事务失败：{e}");
-                return;
-            }
-        };
-        if let Err(e) = tx.execute(
+        let json = serde_json::to_string(snap).map_err(|e| format!("序列化额度快照失败：{e}"))?;
+        let tx = c.unchecked_transaction().map_err(|e| format!("开启 SQLite 事务失败：{e}"))?;
+        tx.execute(
             "INSERT INTO pool_state(platform,pool_id,data,updated_at) VALUES(?1,?2,?3,?4)
              ON CONFLICT(platform,pool_id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
             params![snap.platform, snap.pool_id, json, snap.captured_at],
-        ) {
-            crate::log::warning!("保存额度快照失败：{e}");
-            return;
-        }
+        )
+        .map_err(|e| format!("保存额度快照失败：{e}"))?;
         if snap.source != "manual" {
             // 手动数据不是持续采集：只保存最新快照，不写入历史采样，避免伪造消耗曲线与速度估算。
             for w in &snap.windows {
-                if let Err(e) = tx.execute(
+                tx.execute(
                     "INSERT INTO samples(platform,pool_id,window_kind,used_percent,remaining_percent,resets_at,window_minutes,captured_at,source,is_real)
                      VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
                     params![
                         snap.platform, snap.pool_id, w.kind, w.used_percent, w.remaining_percent,
                         w.resets_at, w.window_minutes, snap.captured_at, snap.source, if snap.is_real { 1 } else { 0 }
                     ],
-                ) {
-                    crate::log::warning!("保存采样失败：{e}");
-                    return;
-                }
+                )
+                .map_err(|e| format!("保存采样失败：{e}"))?;
             }
         }
-        if let Err(e) = tx.commit() {
-            crate::log::warning!("提交额度快照事务失败：{e}");
-        }
+        tx.commit().map_err(|e| format!("提交额度快照事务失败：{e}"))?;
+        Ok(())
     }
 
     pub fn load_pool_snapshots(&self) -> Vec<PoolSnapshot> {
@@ -953,8 +937,8 @@ mod tests {
     #[test]
     fn snapshots_and_samples_roundtrip() {
         let s = Store::open_memory().unwrap();
-        s.save_pool_snapshot(&snap(1000, 80.0));
-        s.save_pool_snapshot(&snap(2000, 70.0));
+        s.save_pool_snapshot(&snap(1000, 80.0)).unwrap();
+        s.save_pool_snapshot(&snap(2000, 70.0)).unwrap();
         let snaps = s.load_pool_snapshots();
         assert_eq!(snaps.len(), 1);
         assert_eq!(snaps[0].captured_at, 2000);
@@ -1033,9 +1017,9 @@ mod tests {
     #[test]
     fn last_sample_before_returns_nearest_earlier_row() {
         let s = Store::open_memory().unwrap();
-        s.save_pool_snapshot(&snap(1000, 80.0));
-        s.save_pool_snapshot(&snap(2000, 70.0));
-        s.save_pool_snapshot(&snap(3000, 60.0));
+        s.save_pool_snapshot(&snap(1000, 80.0)).unwrap();
+        s.save_pool_snapshot(&snap(2000, 70.0)).unwrap();
+        s.save_pool_snapshot(&snap(3000, 60.0)).unwrap();
         // 早于 2500 的最近一条是 2000
         let row = s.last_sample_before("codex", "codex:codex", "weekly", 0, 2500).unwrap();
         assert_eq!(row.captured_at, 2000);
@@ -1055,7 +1039,7 @@ mod tests {
         let mut m = snap(1000, 80.0);
         m.source = "manual".into();
         m.is_real = false;
-        s.save_pool_snapshot(&m);
+        s.save_pool_snapshot(&m).unwrap();
         assert_eq!(s.load_pool_snapshots().len(), 1);
         assert!(s.samples("codex", "codex:codex", "weekly", 0).is_empty());
     }
@@ -1121,8 +1105,8 @@ mod tests {
     #[test]
     fn pruning_removes_only_old_rows() {
         let s = Store::open_memory().unwrap();
-        s.save_pool_snapshot(&snap(1000, 80.0));
-        s.save_pool_snapshot(&snap(2000, 70.0));
+        s.save_pool_snapshot(&snap(1000, 80.0)).unwrap();
+        s.save_pool_snapshot(&snap(2000, 70.0)).unwrap();
         s.add_event("codex", "codex:codex", "normal_reset", Some("weekly"), 1000, "old", "d", "");
         s.add_event("codex", "codex:codex", "normal_reset", Some("weekly"), 2000, "new", "d", "");
         s.prune_samples(1500);
@@ -1136,8 +1120,8 @@ mod tests {
     #[test]
     fn delete_samples_and_kv_prefix() {
         let s = Store::open_memory().unwrap();
-        s.save_pool_snapshot(&snap(1000, 80.0));
-        s.save_pool_snapshot(&snap(2000, 70.0));
+        s.save_pool_snapshot(&snap(1000, 80.0)).unwrap();
+        s.save_pool_snapshot(&snap(2000, 70.0)).unwrap();
         assert_eq!(s.pool_ids("codex"), vec!["codex:codex".to_string()]);
         s.set_kv("pending:codex:codex:weekly", "{}");
         s.set_kv("pending:agy:default:weekly", "{}");

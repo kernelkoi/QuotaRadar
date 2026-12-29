@@ -254,6 +254,8 @@ impl AppState {
             collect_unless(clash_retry, providers::collect_clash(&settings, &self.store, now))
         );
 
+        // 本轮采集成功但落库失败的（平台, 错误）：运行时统一标记为失败，前端不再显示 ok
+        let mut save_failures: Vec<(String, String)> = Vec::new();
         for (platform, retry_at, res) in [
             (PLATFORM_CODEX, codex_retry, codex_res),
             (PLATFORM_AGY, agy_retry, agy_res),
@@ -295,7 +297,10 @@ impl AppState {
                     }
                     let prev_hint = prev_snap.and_then(|p| p.account_hint.clone());
                     let analysis = events::analyze_snapshot(&self.store, snap, prev_hint.as_deref(), now);
-                    self.store.save_pool_snapshot(snap);
+                    if let Err(e) = self.store.save_pool_snapshot(snap) {
+                        // 采集成功但落库失败：不能让运行时保持 ok 静默继续，记录后统一标记失败
+                        save_failures.push((platform.clone(), e));
+                    }
                     for ev in analysis.events {
                         // 外部额度突变：先更新计划重锚点，再记事件与通知。
                         if let Some(kind) = ev.window_kind.as_deref() {
@@ -409,7 +414,16 @@ impl AppState {
                 },
                 next_retry_at,
             };
-            self.runtime.lock().unwrap().providers.insert(platform, rt);
+            self.runtime.lock().unwrap().providers.insert(platform.clone(), rt);
+            // 采集成功但落库失败的平台：运行时标记为失败，前端按「上一次成功的数据」展示并提示原因
+            for (failed, msg) in &save_failures {
+                if *failed == platform {
+                    if let Some(entry) = self.runtime.lock().unwrap().providers.get_mut(failed) {
+                        entry.state = "error".into();
+                        entry.message = Some(format!("采集成功，但写入本地数据库失败：{msg}"));
+                    }
+                }
+            }
         }
 
         {
@@ -1338,7 +1352,7 @@ mod tests {
         let res = providers::collect_agy(&state.settings(), now).await;
         assert_eq!(res.state, "ok");
         for snap in &res.snapshots {
-            state.store.save_pool_snapshot(snap);
+            state.store.save_pool_snapshot(snap).unwrap();
         }
 
         let d = build_dashboard(&state);
@@ -1398,11 +1412,11 @@ mod tests {
             used_bytes: None,
         };
         // 上一周期采样（resets_at 不同）不应混入当前周期
-        state.store.save_pool_snapshot(&clash_snap(now - 2 * 3600, 10.0, old_reset));
+        state.store.save_pool_snapshot(&clash_snap(now - 2 * 3600, 10.0, old_reset)).unwrap();
         // 当前周期采样，最早一条在 36 小时前（超过原先 24 小时回看范围）
-        state.store.save_pool_snapshot(&clash_snap(now - 36 * 3600, 70.0, resets));
-        state.store.save_pool_snapshot(&clash_snap(now - 3600, 55.0, resets));
-        state.store.save_pool_snapshot(&clash_snap(now, 50.0, resets));
+        state.store.save_pool_snapshot(&clash_snap(now - 36 * 3600, 70.0, resets)).unwrap();
+        state.store.save_pool_snapshot(&clash_snap(now - 3600, 55.0, resets)).unwrap();
+        state.store.save_pool_snapshot(&clash_snap(now, 50.0, resets)).unwrap();
 
         let pv = build_planner_view(&state, "clash", "clash:test", "billing").unwrap();
         assert!(pv.eval.is_none(), "无窗口时长的套餐不参与额度规划");
@@ -1450,7 +1464,7 @@ mod tests {
             error: None,
             total_bytes: Some(200 * 1024 * 1024 * 1024),
             used_bytes: Some(120 * 1024 * 1024 * 1024),
-        });
+        }).unwrap();
         let pv = build_planner_view(&state, "clash", "clash:test", "billing").unwrap();
         assert!(pv.window.window_minutes.unwrap() > 9 * 1440);
         assert!(pv.eval.is_some(), "知道周期起始时间后机场套餐参与规划");
@@ -1510,8 +1524,8 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let now = now_ts();
         let resets = now + 86400;
-        store.save_pool_snapshot(&test_snapshot("agy", "agy:cli:gemini", "agy-cli", now, 50.0, resets, 10080));
-        store.save_pool_snapshot(&test_snapshot("agy", "agy:cli:3p", "agy-cli", now, 60.0, resets, 10080));
+        store.save_pool_snapshot(&test_snapshot("agy", "agy:cli:gemini", "agy-cli", now, 50.0, resets, 10080)).unwrap();
+        store.save_pool_snapshot(&test_snapshot("agy", "agy:cli:3p", "agy-cli", now, 60.0, resets, 10080)).unwrap();
         let keep = vec!["agy:cli:3p".to_string()];
         track_missing_pools(&store, "agy", &keep);
         track_missing_pools(&store, "agy", &keep);
@@ -1531,14 +1545,14 @@ mod tests {
         // 上一周期：3 小时前剩余 20%（已用 80%）
         state.store.save_pool_snapshot(&test_snapshot(
             "codex", "codex:codex", "codex-app-server", now - 3 * 3600, 20.0, now - 3 * 3600, 300,
-        ));
+        )).unwrap();
         // 当前周期起点 = now - 2h（重置时间 now + 3h，窗口 5h）
         state.store.save_pool_snapshot(&test_snapshot(
             "codex", "codex:codex", "codex-app-server", now - 110 * 60, 80.0, now + 3 * 3600, 300,
-        ));
+        )).unwrap();
         state.store.save_pool_snapshot(&test_snapshot(
             "codex", "codex:codex", "codex-app-server", now - 10 * 60, 75.0, now + 3 * 3600, 300,
-        ));
+        )).unwrap();
         let d = build_dashboard(&state);
         let w = &d.pools[0].windows[0];
         assert!(w.pace.sufficient_history);
@@ -1597,7 +1611,7 @@ mod tests {
             (3600, 40.0, 18.0, short_reset - 3600),
             (600, 5.0, 18.0, short_reset),
         ] {
-            state.store.save_pool_snapshot(&dual_window_snapshot(now - dt, s, w, sr, weekly_reset));
+            state.store.save_pool_snapshot(&dual_window_snapshot(now - dt, s, w, sr, weekly_reset)).unwrap();
         }
         let d = build_dashboard(&state);
         let est = d.pools[0].ratio_estimate.as_ref().expect("ratio estimate should be available");
@@ -1617,7 +1631,7 @@ mod tests {
             let mut snap = dual_window_snapshot(now - dt, s, w, short_reset, weekly_reset);
             snap.source = "mock".into();
             snap.is_real = false;
-            state.store.save_pool_snapshot(&snap);
+            state.store.save_pool_snapshot(&snap).unwrap();
         }
         let d = build_dashboard(&state);
         assert!(d.pools[0].ratio_estimate.is_none(), "mock data must not be used for ratio estimation");
@@ -1664,7 +1678,7 @@ mod tests {
             (now - 3 * 86400 + 60, 100.0, cur_resets),
             (now - 60, 70.0, cur_resets),
         ] {
-            state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", captured, remaining, resets, Some(w / 60)));
+            state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", captured, remaining, resets, Some(w / 60))).unwrap();
         }
         let h = build_history_view(&state, "codex", "codex:codex", "weekly").unwrap();
         assert!((h.since - (now - w)).abs() <= 5, "since={}", h.since);
@@ -1694,8 +1708,8 @@ mod tests {
         let state = AppState::new(Store::open_memory().unwrap());
         let now = now_ts();
         // 当前窗口缺少时长：按 7 天回看；采样没有时长 → 周期不生成曲线
-        state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", now - 60, 50.0, now + 86400, None));
-        state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", now - 8 * 86400, 50.0, now - 7 * 86400, None));
+        state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", now - 60, 50.0, now + 86400, None)).unwrap();
+        state.store.save_pool_snapshot(&weekly_snapshot("codex:codex", now - 8 * 86400, 50.0, now - 7 * 86400, None)).unwrap();
         let h = build_history_view(&state, "codex", "codex:codex", "weekly").unwrap();
         assert_eq!(h.window_minutes, None);
         assert!((h.since - (now - 7 * 86400)).abs() <= 5);
@@ -1713,7 +1727,7 @@ mod tests {
         let now = now_ts();
         state.store.save_pool_snapshot(&test_snapshot(
             "codex", "codex:codex", "codex-app-server", now - 60, 80.0, now + 3600, 300,
-        ));
+        )).unwrap();
         let mut s = Settings::default();
         s.codex_enabled = false;
         s.agy_mode = "off".into();
@@ -1743,7 +1757,7 @@ mod tests {
         replace_settings(&state,s);
         let mut prev = providers::agy::manual_snapshot(&state.settings().agy_manual, now - 3600).unwrap();
         prev.captured_at = now - 3600;
-        state.store.save_pool_snapshot(&prev);
+        state.store.save_pool_snapshot(&prev).unwrap();
 
         state.run_provider_cycle().await;
         let snaps = state.store.load_pool_snapshots();
@@ -1771,7 +1785,7 @@ mod tests {
         replace_settings(&state,s);
         // 写入一份旧快照，但平台已禁用 → 不应展示
         let snap = providers::agy::mock_snapshot(now).unwrap();
-        state.store.save_pool_snapshot(&snap);
+        state.store.save_pool_snapshot(&snap).unwrap();
         let d = build_dashboard(&state);
         assert!(d.pools.is_empty());
     }
@@ -1797,8 +1811,8 @@ mod tests {
             });
             snap
         };
-        state.store.save_pool_snapshot(&make("agy:cli:3p", "Antigravity · Claude and GPT models"));
-        state.store.save_pool_snapshot(&make("agy:cli:gemini", "Antigravity · Gemini Models"));
+        state.store.save_pool_snapshot(&make("agy:cli:3p", "Antigravity · Claude and GPT models")).unwrap();
+        state.store.save_pool_snapshot(&make("agy:cli:gemini", "Antigravity · Gemini Models")).unwrap();
         let d = build_dashboard(&state);
         let labels: Vec<&str> = d.pools.iter().map(|p| p.snapshot.pool_label.as_str()).collect();
         assert_eq!(labels, vec!["Antigravity · Gemini Models", "Antigravity · Claude and GPT models"]);
@@ -2140,7 +2154,7 @@ mod tests {
                 expires_at: Some(now + 2 * 86400),
             }],
         });
-        state.store.save_pool_snapshot(&snap);
+        state.store.save_pool_snapshot(&snap).unwrap();
 
         let anchor = start_card_plan(&state, "codex", "codex:codex", "weekly").unwrap();
         assert_eq!(anchor.reason, "reset_card");

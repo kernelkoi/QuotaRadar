@@ -528,7 +528,7 @@ mod tests {
             s.windows[0].window_minutes = None;
             s
         };
-        store.save_pool_snapshot(&clash_snap(NOW - 60, 80.0, "10.00 / 200 GB"));
+        store.save_pool_snapshot(&clash_snap(NOW - 60, 80.0, "10.00 / 200 GB")).unwrap();
         let next = clash_snap(NOW, 79.0, "11.00 / 200 GB");
         let a = analyze_snapshot(&store, &next, Some("10.00 / 200 GB"), NOW);
         assert!(a.events.iter().all(|e| e.kind != "account_switch"), "clash 用量摘要变化不应报账户切换");
@@ -539,7 +539,7 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let reset = NOW + 5 * 86400;
         // 旧账户：基线 40%，且有一条待确认的异常
-        store.save_pool_snapshot(&snap(NOW - 300, 40.0, reset, Some("acct-a")));
+        store.save_pool_snapshot(&snap(NOW - 300, 40.0, reset, Some("acct-a"))).unwrap();
         store.set_kv(&pending_key("codex", "codex:codex", "weekly"), "{}");
         // 新账户剩余 90%：只应报账户切换，不应再报部分恢复/提前重置，也不应保留旧 pending
         let a = analyze_snapshot(&store, &snap(NOW, 90.0, reset, Some("acct-b")), Some("acct-a"), NOW);
@@ -556,7 +556,7 @@ mod tests {
         let mut prev = snap(NOW - 300, 10.0, NOW - 60, None);
         prev.source = "mock".into();
         prev.is_real = false;
-        store.save_pool_snapshot(&prev);
+        store.save_pool_snapshot(&prev).unwrap();
         let mut next = snap(NOW, 100.0, NOW - 60 + 300 * 60, None);
         next.source = "mock".into();
         next.is_real = false;
@@ -604,23 +604,23 @@ mod tests {
         // 第一次采样：基线 40%
         let a0 = analyze_snapshot(&store, &snap(NOW, 40.0, reset, Some("…a")), None, NOW);
         assert!(a0.events.is_empty());
-        store.save_pool_snapshot(&snap(NOW, 40.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW, 40.0, reset, Some("…a"))).unwrap();
         // 第二次：突然恢复到 95%（接口抖动场景）
         let a1 = analyze_snapshot(&store, &snap(NOW + 60, 95.0, reset, Some("…a")), Some("…a"), NOW + 60);
         assert!(a1.events.is_empty(), "首次异常只能进入待确认");
         assert!(a1.needs_recheck);
-        store.save_pool_snapshot(&snap(NOW + 60, 95.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW + 60, 95.0, reset, Some("…a"))).unwrap();
         // 二次采样回落到 40% → 判定为抖动，不产生事件
         let a2 = analyze_snapshot(&store, &snap(NOW + 75, 40.0, reset, Some("…a")), Some("…a"), NOW + 75);
         assert!(a2.events.is_empty());
         assert!(!a2.needs_recheck);
         assert!(store.get_kv(&pending_key("codex", "codex:codex", "weekly")).is_none());
-        store.save_pool_snapshot(&snap(NOW + 75, 40.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW + 75, 40.0, reset, Some("…a"))).unwrap();
 
         // 再次出现异常并二次采样确认 → 记录事件
         let a3 = analyze_snapshot(&store, &snap(NOW + 120, 96.0, reset, Some("…a")), Some("…a"), NOW + 120);
         assert!(a3.events.is_empty() && a3.needs_recheck);
-        store.save_pool_snapshot(&snap(NOW + 120, 96.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW + 120, 96.0, reset, Some("…a"))).unwrap();
         let a4 = analyze_snapshot(&store, &snap(NOW + 135, 96.0, reset, Some("…a")), Some("…a"), NOW + 135);
         assert_eq!(a4.events.len(), 1);
         assert_eq!(a4.events[0].kind, "early_reset");
@@ -641,7 +641,7 @@ mod tests {
     fn normal_reset_emits_immediately() {
         let store = Store::open_memory().unwrap();
         let reset = NOW - 60;
-        store.save_pool_snapshot(&snap(NOW - 30, 10.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW - 30, 10.0, reset, Some("…a"))).unwrap();
         let a = analyze_snapshot(&store, &snap(NOW, 100.0, reset + 10080 * 60, Some("…a")), Some("…a"), NOW);
         assert_eq!(a.events.len(), 1);
         assert_eq!(a.events[0].kind, "normal_reset");
@@ -653,14 +653,14 @@ mod tests {
     fn account_switch_detected() {
         let store = Store::open_memory().unwrap();
         let reset = NOW + 5 * 86400;
-        store.save_pool_snapshot(&snap(NOW - 60, 80.0, reset, Some("…aaa111")));
+        store.save_pool_snapshot(&snap(NOW - 60, 80.0, reset, Some("…aaa111"))).unwrap();
         let a = analyze_snapshot(&store, &snap(NOW, 80.0, reset, Some("…bbb222")), Some("…aaa111"), NOW);
         assert!(a.events.iter().any(|e| e.kind == "account_switch"));
         // 模拟调用方落库：window_kind 为 NULL（池级事件）
         let ev = a.events.iter().find(|e| e.kind == "account_switch").unwrap();
         store.add_event(&ev.platform, &ev.pool_id, &ev.kind, ev.window_kind.as_deref(), NOW, &ev.title, &ev.detail, "");
         // 下一周期账户提示仍是新账户 → 1 小时内不应重复产生账户切换事件
-        store.save_pool_snapshot(&snap(NOW, 80.0, reset, Some("…bbb222")));
+        store.save_pool_snapshot(&snap(NOW, 80.0, reset, Some("…bbb222"))).unwrap();
         let b = analyze_snapshot(&store, &snap(NOW + 300, 80.0, reset, Some("…bbb222")), Some("…bbb222"), NOW + 300);
         assert!(b.events.iter().all(|e| e.kind != "account_switch"), "同一账户切换不应重复通知");
     }
@@ -695,11 +695,11 @@ mod tests {
         let store = Store::open_memory().unwrap();
         let reset = NOW + 5 * 86400;
         // 基线 40%
-        store.save_pool_snapshot(&snap(NOW - 300, 40.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW - 300, 40.0, reset, Some("…a"))).unwrap();
         // 抖动到 95% → 进入 pending
         let a1 = analyze_snapshot(&store, &snap(NOW, 95.0, reset, Some("…a")), Some("…a"), NOW);
         assert!(a1.events.is_empty() && a1.needs_recheck);
-        store.save_pool_snapshot(&snap(NOW, 95.0, reset, Some("…a")));
+        store.save_pool_snapshot(&snap(NOW, 95.0, reset, Some("…a"))).unwrap();
         // 下一采样既不是 95%（拒掉 pending），也不是基线 40%，而是 15%：
         // 相对基线的真实回落不能被吞掉，应生成新的 pending
         let a2 = analyze_snapshot(&store, &snap(NOW + 15, 15.0, reset, Some("…a")), Some("…a"), NOW + 15);
