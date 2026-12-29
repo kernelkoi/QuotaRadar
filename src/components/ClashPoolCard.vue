@@ -23,6 +23,11 @@ const model = computed(() => {
 
 const windowKind = computed(() => props.pool.windows[0]?.window.kind ?? '');
 const detailTitle = computed(() => `查看${props.pool.windows[0]?.window.label ?? '套餐'}详情`);
+
+/** 大数字右侧的「已用 xx%」按醒目元素展示（.w-pct + 状态色）；其余说明（暂无今日明细 / 理想预算未知 / 已用 —）保持小号灰字 */
+function isPctSub(sub: string): boolean {
+  return sub.startsWith('已用 ') && !sub.endsWith('—');
+}
 </script>
 
 <template>
@@ -42,7 +47,7 @@ const detailTitle = computed(() => `查看${props.pool.windows[0]?.window.label 
 
       <span class="w-num-row">
         <span class="w-num" :class="model.cycle.sizeClass">
-          {{ model.cycle.value }}<span class="w-unit">{{ model.cycle.unit }}</span><span class="w-sub">{{ model.cycle.sub }}</span>
+          {{ model.cycle.value }}<span class="w-unit">{{ model.cycle.unit }}</span><span v-if="isPctSub(model.cycle.sub)" class="w-pct" :class="model.cycle.deltaTone">{{ model.cycle.sub }}</span><span v-else class="w-sub">{{ model.cycle.sub }}</span>
         </span>
       </span>
 
@@ -88,7 +93,7 @@ const detailTitle = computed(() => `查看${props.pool.windows[0]?.window.label 
 
       <span class="w-num-row">
         <span class="w-num" :class="model.today.sizeClass">
-          {{ model.today.value }}<span class="w-unit">{{ model.today.unit }}</span><span class="w-sub">{{ model.today.sub }}</span>
+          {{ model.today.value }}<span class="w-unit">{{ model.today.unit }}</span><span v-if="isPctSub(model.today.sub)" class="w-pct" :class="model.today.deltaTone">{{ model.today.sub }}</span><span v-else class="w-sub">{{ model.today.sub }}</span>
         </span>
       </span>
 
