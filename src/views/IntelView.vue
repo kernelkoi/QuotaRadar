@@ -3,7 +3,8 @@ import { computed, ref, watch } from 'vue';
 import type { Dashboard, IntelItem, IntelReadPayload } from '../types';
 import { api } from '../api';
 import Icon from '../components/Icon.vue';
-import { fmtDateTime, fmtRelative, intelEventLabel, intelCredibilityLabel, platformLabel, eventKindLabel, pad } from '../format';
+import { fmtDateTime, fmtRelative, intelEventLabel, intelCredibilityLabel, platformLabel, eventKindLabel } from '../format';
+import { groupIntelByBeijingDay } from '../intelGroup';
 
 const props = defineProps<{ dashboard: Dashboard; now: number }>();
 // read：标记已读后回传标记范围与最新未读数，由 App 就地更新角标并清除总览提醒
@@ -32,16 +33,7 @@ async function load() {
 // 所以这里只在这些真正改变列表的时机加载
 watch([filter, unreadOnly, () => props.dashboard.runtime.last_intel_cycle_at], load, { immediate: true });
 
-const groups = computed(() => {
-  const map = new Map<string, IntelItem[]>();
-  for (const it of items.value) {
-    const d = new Date(it.posted_at * 1000);
-    const key = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-    if (!map.has(key)) map.set(key, []);
-    map.get(key)!.push(it);
-  }
-  return Array.from(map.entries()).map(([date, list]) => ({ date, list }));
-});
+const groups = computed(() => groupIntelByBeijingDay(items.value));
 
 const unreadShown = computed(() => items.value.filter((i) => !i.is_read).length);
 

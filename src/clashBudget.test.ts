@@ -24,7 +24,8 @@ import {
   todayRangeLabel,
   type ClashBudget,
 } from './clashBudget.ts';
-import type { PoolView, QuotaDailyView } from './types.ts';
+import type { IntelItem, PoolView, QuotaDailyView } from './types.ts';
+import { groupIntelByBeijingDay } from './intelGroup.ts';
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
@@ -339,6 +340,18 @@ test('beijingDayKey / nextBeijingMidnight：只按 UTC+8 计算，与系统时�
   assert.equal(fmtBeijingDateTime(midnight), '2026-12-27 00:00');
   assert.equal(fmtBeijingDateTime(midnight + 8 * 3600 + 5 * 60), '2026-12-27 08:05');
   assert.equal(fmtBeijingDateTime(null), '—');
+});
+
+test('情报时间线分组：按北京时间日期分日，与系统时区无关（IntelView 复用 beijingDayKey）', () => {
+  const item = (posted_at: number): IntelItem => ({ uid: `u${posted_at}`, source: 'tokenusage.dev', platform: 'codex', post_id: 'p', url: 'https://tokenusage.dev/resets', event_type: 'official_reset', reset_type: null, title: 't', summary: 's', posted_at, discovered_at: posted_at, credibility: 'community', is_read: false });
+  // 2026-12-26 23:59:59 北京时间 = 15:59:59 UTC：归 12-26；下一秒归 12-27
+  const late = Date.UTC(2026, 11, 26, 15, 59, 59) / 1000;
+  const early = late + 1;
+  const groups = groupIntelByBeijingDay([item(early), item(late), item(late)]);
+  assert.deepEqual(groups.map((g) => g.date), ['2026-12-27', '2026-12-26']);
+  assert.deepEqual(groups[1].list.map((i) => i.uid), [`u${late}`, `u${late}`]);
+  assert.equal(groups[0].list.length, 1);
+  assert.deepEqual(groupIntelByBeijingDay([]), []);
 });
 
 test('时间与说明文案：周期起点、重置倒计时、今日统计范围', () => {
